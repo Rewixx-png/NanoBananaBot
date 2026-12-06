@@ -36,7 +36,32 @@ _TG_MAX_BYTES = TELEGRAM_MEDIA_MAX_BYTES
 
 
 async def _helper_llm_text(prompt: str, max_tokens: int = 100, temperature: float = 0.3, timeout: int = 20) -> str:
-    """Short auxiliary LLM call for agent media tools via OmniRoute with Gemini fallback."""
+    """Short auxiliary LLM call for agent media tools: Groq first (zero Antigravity quota), then Gemini, then OmniRoute."""
+    try:
+        from services.groq_service import generate_text_with_groq
+        groq_text = await generate_text_with_groq(
+            prompt,
+            system_prompt="",
+            temperature=temperature,
+            max_tokens=max(max_tokens, 256),
+            reasoning_effort="low",
+            timeout=min(timeout, 20),
+        )
+        if groq_text:
+            return groq_text.strip()
+    except Exception as exc:
+        logger.debug("Groq helper LLM fallback: %s: %s", type(exc).__name__, exc)
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+    }
+    data, _key, _err = await gemini_post(f"models/{GEMINI_MULTIMODAL_MODEL}:generateContent", payload, timeout=float(timeout))
+    if data:
+        gem_text = gemini_text_of(data).strip()
+        if gem_text:
+            return gem_text
+
     if is_omniroute_configured():
         try:
             text = await omniroute_text(prompt, max_tokens=max_tokens, temperature=temperature, timeout=timeout)
@@ -44,13 +69,6 @@ async def _helper_llm_text(prompt: str, max_tokens: int = 100, temperature: floa
                 return text.strip()
         except Exception as exc:
             logger.debug("OmniRoute helper LLM fallback: %s: %s", type(exc).__name__, exc)
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
-    }
-    data, _key, _err = await gemini_post(f"models/{GEMINI_MULTIMODAL_MODEL}:generateContent", payload, timeout=float(timeout))
-    if data:
-        return gemini_text_of(data).strip()
     return ""
 
 
@@ -63,7 +81,7 @@ async def _tool_search_image(
     """Autonomous image search: formulate query → find URLs → evaluate → retry."""
     search_desc = description or query
     tried_queries: list[str] = []
-    max_rounds = 3
+    max_rounds = 2
 
     async def _st(text: str):
         try:
@@ -93,7 +111,7 @@ async def _tool_search_image(
 
         await _st(f"Нашёл {len(image_urls)} кандидатов, проверяю...")
 
-        for img_url in image_urls[:8]:
+        for img_url in image_urls[:4]:
             img_bytes = await _download_bytes(img_url, max_bytes=10 * 1024 * 1024)
             if not img_bytes or len(img_bytes) < 1000:
                 continue

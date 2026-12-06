@@ -36,6 +36,7 @@ from handlers.music_studio_ui import (
 from handlers.music_ui import (
     _cut,
     _fmt_duration,
+    clean_music_error_detail,
     suno_cancel_keyboard,
     tg_icon,
     ui_button,
@@ -142,9 +143,11 @@ async def _run_with_progress(
         await _edit_or_send(bot, chat_id, msg_id, f"<b>{escape(title)}</b> — отменено.", studio_hub_keyboard(), thread_id)
         return None, None, True, msg_id
     if err:
+        logger.error(f'Suno Studio {title} failed: {err}')
+        detail = clean_music_error_detail(str(err), limit=350) or str(err)[:350]
         await _edit_or_send(
             bot, chat_id, msg_id,
-            f"<b>Ошибка ({escape(title)}):</b>\n<code>{escape(_cut(str(err), 350))}</code>",
+            f"<b>Ошибка ({escape(title)}):</b>\n<code>{escape(detail)}</code>",
             studio_hub_keyboard(), thread_id,
         )
         return None, err, False, msg_id

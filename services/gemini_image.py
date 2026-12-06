@@ -137,6 +137,36 @@ async def generate_image_prompt(prompt: str, images_bytes: list, prev_prompts: l
         return (english, russian)
 
     valid_imgs = [img for img in images_bytes if img]
+    parts = []
+    for img in valid_imgs:
+        parts.append({'inlineData': {'mimeType': _guess_image_mime(img), 'data': base64.b64encode(img).decode()}})
+    parts.append({'text': user_text})
+    last_gemini_err = None
+    for model_name in GEMINI_PROMPT_MODELS:
+        payload = {'systemInstruction': {'parts': [{'text': sys_text}]}, 'contents': [{'parts': parts}], 'generationConfig': {'temperature': 0.95}}
+        data, _key, err = await gemini_post(f"models/{model_name}:generateContent", payload, timeout=35.0)
+        if data is not None:
+            raw = gemini_text_of(data).strip()
+            if raw:
+                english, russian = _parse_prompt_pair(raw)
+                return (english, russian, None)
+        if err and '404' in str(err):
+            continue
+        if err:
+            last_gemini_err = str(err)
+            break
+
+    # Try free NVIDIA Vision before spending Antigravity quota (single-image prompts).
+    if len(valid_imgs) == 1:
+        try:
+            from services.nvidia_vision import analyze_image as nvidia_analyze_image
+            nv_raw = await nvidia_analyze_image(valid_imgs[0], f"{sys_text}\n\n{user_text}")
+            if nv_raw and nv_raw.strip():
+                english, russian = _parse_prompt_pair(nv_raw.strip())
+                return (english, russian, None)
+        except Exception as exc:
+            logging.debug('NVIDIA generate_image_prompt fallback skipped: %s: %s', type(exc).__name__, exc)
+
     if valid_imgs and is_omniroute_configured():
         try:
             raw = await analyze_images_with_omniroute(
@@ -150,22 +180,6 @@ async def generate_image_prompt(prompt: str, images_bytes: list, prev_prompts: l
                 english, russian = _parse_prompt_pair(raw.strip())
                 return (english, russian, None)
         except Exception as exc:
-            logging.warning('OmniRoute generate_image_prompt failed, falling back to Gemini: %s: %s', type(exc).__name__, exc)
+            logging.warning('OmniRoute generate_image_prompt fallback failed: %s: %s', type(exc).__name__, exc)
 
-    parts = []
-    for img in valid_imgs:
-        parts.append({'inlineData': {'mimeType': _guess_image_mime(img), 'data': base64.b64encode(img).decode()}})
-    parts.append({'text': user_text})
-    for model_name in GEMINI_PROMPT_MODELS:
-        payload = {'systemInstruction': {'parts': [{'text': sys_text}]}, 'contents': [{'parts': parts}], 'generationConfig': {'temperature': 0.95}}
-        data, _key, err = await gemini_post(f"models/{model_name}:generateContent", payload, timeout=35.0)
-        if data is not None:
-            raw = gemini_text_of(data).strip()
-            if raw:
-                english, russian = _parse_prompt_pair(raw)
-                return (english, russian, None)
-        if err and '404' in str(err):
-            continue
-        if err:
-            return (None, None, str(err))
-    return (None, None, 'Все модели недоступны')
+    return (None, None, last_gemini_err or 'Все модели недоступны')

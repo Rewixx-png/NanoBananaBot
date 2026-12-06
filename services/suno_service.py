@@ -148,6 +148,41 @@ async def _get_detail(session: aiohttp.ClientSession, task_id: str, key: str) ->
     return body
 
 
+async def _record_key_error(
+    code: Any,
+    body: dict,
+    key: str,
+    key_errors: list[str],
+    codes_seen: set[Any],
+    log_label: str,
+) -> tuple[str, str, bool]:
+    """Log/retire a failed Suno key response; return (described, raw_msg, should_retry)."""
+    message = str(body.get('msg') or _code_msg(code, f'код {code}'))
+    described = f'{_code_msg(code, "Ошибка Suno")}: {message}'
+    key_errors.append(f'{key[:8]}…: {described}')
+    codes_seen.add(code)
+    logger.warning(f'{log_label} -> {code} on key {key[:8]}…: {message}')
+    if code == 401:
+        await remove_key(key)
+    elif code in (430, 405):
+        await remove_key(key, 429)
+    return described, message, (code in _KEY_ERRORS)
+
+
+def _format_key_pool_error(
+    last_error: str,
+    last_message: str,
+    key_errors: list[str],
+    codes_seen: set[Any],
+) -> str:
+    detail = '\n\nПопытки:\n' + '\n'.join(key_errors[:5]) if key_errors else ''
+    if len(key_errors) > 1 and codes_seen and codes_seen <= {402, 429}:
+        headline = f'Suno: на всех {len(key_errors)} ключах недостаточно кредитов: {last_message}'
+    else:
+        headline = last_error if last_error.startswith('Suno:') else f'Suno: {last_error}'
+    return f'{headline}{detail}'
+
+
 async def _call_with_keys(
     method: str,
     path: str,
@@ -170,7 +205,9 @@ async def _call_with_keys(
         )
 
     key_errors: list[str] = []
+    codes_seen: set[Any] = set()
     last_error = 'Suno не ответил.'
+    last_message = last_error
 
     async with aiohttp.ClientSession() as session:
         for key in keys:
@@ -180,28 +217,23 @@ async def _call_with_keys(
                 else:
                     _, body = await _post(session, path, key, payload or {}, base_url=base_url, timeout=timeout)
             except Exception as e:
-                last_error = f'Suno: {type(e).__name__}: {e}'
-                logger.warning(last_error)
+                last_error = f'{type(e).__name__}: {e}'
+                last_message = last_error
+                logger.warning(f'Suno {path}: {last_error}')
                 continue
 
             code = body.get('code')
             if code in accept_codes or (code is None and body.get('success') is True):
                 return body, key, None
 
-            message = body.get('msg') or _code_msg(code, f'код {code}')
-            described = f'{_code_msg(code, "Ошибка Suno")}: {message}'
-            key_errors.append(f'{key[:8]}…: {described}')
-            logger.warning(f'Suno {path} -> {code} on key {key[:8]}…: {message}')
-            if code == 401:
-                await remove_key(key)
-            elif code in (430, 405):
-                await remove_key(key, 429)
+            described, last_message, should_retry = await _record_key_error(
+                code, body, key, key_errors, codes_seen, f'Suno {path}',
+            )
             last_error = described
-            if code not in _KEY_ERRORS:
+            if not should_retry:
                 break
 
-    detail = '\n\nПопытки:\n' + '\n'.join(key_errors[:5]) if key_errors else ''
-    return None, None, f'Suno: {last_error}{detail}'
+    return None, None, _format_key_pool_error(last_error, last_message, key_errors, codes_seen)
 
 
 async def _download_bytes(session: aiohttp.ClientSession, url: str, timeout: int = 120) -> Optional[bytes]:
@@ -566,15 +598,18 @@ async def generate_suno(
 
     payload = build_payload(prompt, model_id, cfg)
     key_errors: list[str] = []
+    codes_seen: set[Any] = set()
     last_error = 'Suno не ответил.'
+    last_message = last_error
 
     async with aiohttp.ClientSession() as session:
         for key in keys:
             try:
                 _, body = await _post(session, '/generate', key, payload)
             except Exception as e:
-                last_error = f'Suno: {type(e).__name__}: {e}'
-                logger.warning(last_error)
+                last_error = f'{type(e).__name__}: {e}'
+                last_message = last_error
+                logger.warning(f'Suno /generate: {last_error}')
                 continue
 
             code = body.get('code')
@@ -582,24 +617,19 @@ async def generate_suno(
                 task_id = (body.get('data') or {}).get('taskId')
                 if not task_id:
                     last_error = 'Suno не вернул taskId.'
+                    last_message = last_error
                     continue
                 logger.info(f'Suno task created: {task_id} (model={model_id})')
                 return await _await_tracks(session, task_id, key, status_cb, cancel_event)
 
-            message = body.get('msg') or _code_msg(code, f'код {code}')
-            described = f'{_code_msg(code, "Ошибка Suno")}: {message}'
-            key_errors.append(f'{key[:8]}…: {described}')
-            logger.warning(f'Suno {code} on key {key[:8]}…: {message}')
-            if code == 401:
-                await remove_key(key)
-            elif code == 430:
-                await remove_key(key, 429)
+            described, last_message, should_retry = await _record_key_error(
+                code, body, key, key_errors, codes_seen, 'Suno /generate',
+            )
             last_error = described
-            if code not in _KEY_ERRORS:
+            if not should_retry:
                 break
 
-    detail = '\n\nПопытки:\n' + '\n'.join(key_errors[:5]) if key_errors else ''
-    return None, f'Suno: {last_error}{detail}'
+    return None, _format_key_pool_error(last_error, last_message, key_errors, codes_seen)
 
 
 # ── Music Editing & Transformation Endpoints ─────────────────────────────

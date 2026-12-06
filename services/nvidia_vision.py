@@ -52,18 +52,20 @@ async def _get_validated_keys() -> list[str]:
         logger.warning(f"NVIDIA: keyhunter query failed: {e}")
         return _validated_keys  # stale cache
 
-    all_keys = [r[0] for r in rows if r[0] and "test" not in r[0].lower()]
-    logger.info(f"NVIDIA: loaded {len(all_keys)} keys, validating...")
+    all_keys = [r[0] for r in rows if r[0] and "test" not in r[0].lower()][:30]
+    logger.info(f"NVIDIA: loaded {len(all_keys)} candidate keys, validating...")
+
+    from utils import get_http_session
+    session = await get_http_session()
 
     async def _validate_one(key: str) -> bool:
         try:
-            async with aiohttp.ClientSession() as s:
-                async with s.get(
-                    f"{NVIDIA_BASE}/models",
-                    headers={"Authorization": f"Bearer {key}"},
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as resp:
-                    return resp.status == 200
+            async with session.get(
+                f"{NVIDIA_BASE}/models",
+                headers={"Authorization": f"Bearer {key}"},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                return resp.status == 200
         except Exception:
             return False
 
@@ -77,6 +79,8 @@ async def _get_validated_keys() -> list[str]:
         for k, r in zip(batch, results):
             if r is True:
                 valid.append(k)
+        if len(valid) >= 8:
+            break
 
     _validated_keys = valid
     _validated_at = now
@@ -100,26 +104,31 @@ async def _nvidia_request(
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": 0.7,
+        "chat_template_kwargs": {"enable_thinking": False},
     }
     timeout_obj = aiohttp.ClientTimeout(total=timeout)
+    from utils import get_http_session
+    session = await get_http_session()
 
     for key in keys[:10]:
         try:
-            async with aiohttp.ClientSession() as s:
-                async with s.post(
-                    f"{NVIDIA_BASE}/chat/completions",
-                    json=payload,
-                    headers={
-                        "Authorization": f"Bearer {key}",
-                        "Content-Type": "application/json",
-                    },
-                    timeout=timeout_obj,
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        return data["choices"][0]["message"]["content"]
-                    if resp.status in (401, 403, 429):
-                        continue
+            async with session.post(
+                f"{NVIDIA_BASE}/chat/completions",
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=timeout_obj,
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    content = (((data.get("choices") or [{}])[0] or {}).get("message") or {}).get("content")
+                    if isinstance(content, str) and content.strip():
+                        return content.strip()
+                    continue
+                if resp.status in (401, 403, 429):
+                    continue
         except Exception as e:
             logger.debug(f"NVIDIA: key failed: {type(e).__name__}: {e}")
             continue

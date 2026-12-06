@@ -6,6 +6,7 @@ from typing import Optional
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import NEWS_EMOJI_IDS, SUNO_LYRICS_MAX_CHARS
+from log_filter import mask_secrets
 from state import pending_lyria_configs, pending_suno_configs
 
 _BTN_FIELDS = getattr(InlineKeyboardButton, "model_fields", {})
@@ -585,3 +586,32 @@ def track_tags_keyboard(tags: str) -> Optional[InlineKeyboardMarkup]:
     return InlineKeyboardMarkup(inline_keyboard=[[
         ui_button("Скопировать теги стиля", copy_text=clean[:256]),
     ]])
+
+
+def clean_music_error_detail(error: Optional[str], limit: int = 500) -> str:
+    """Normalize a music provider error for Telegram display (masked, without key-attempt dumps)."""
+    raw = mask_secrets(str(error or "")).strip()
+    if not raw:
+        return ""
+    headline = raw.split("\n\nПопытки:", 1)[0].strip()
+    for prefix in ("Suno:", "Lyria:"):
+        if headline.startswith(prefix):
+            headline = headline[len(prefix):].strip()
+            break
+    if len(headline) > limit:
+        headline = headline[: limit - 1] + "…"
+    return headline
+
+
+def music_error_text(
+    heading: str,
+    error: Optional[str],
+    *,
+    retry_hint: str = "Попробуй ещё раз.",
+) -> str:
+    """Render an HTML error message showing the actual provider failure reason."""
+    detail = clean_music_error_detail(error)
+    header = f"<b>{escape(heading)}.</b> {escape(retry_hint)}".strip()
+    if not detail:
+        return header
+    return f"{header}\n\n<code>{escape(detail)}</code>"

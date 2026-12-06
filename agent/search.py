@@ -13,7 +13,10 @@ from services.omniroute_service import analyze_image_with_omniroute
 from services.security_utils import is_safe_url
 
 from config import (
+    AGENT_SCRAPE_MAX_CHARS,
     AGENT_SCRAPE_TIMEOUT,
+    AGENT_SEARCH_MAX_RESULTS,
+    AGENT_SEARCH_SNIPPET_CHARS,
     AGENT_SEARCH_TIMEOUT,
     FIRECRAWL_SCRAPE_URL,
     FIRECRAWL_SEARCH_URL,
@@ -34,14 +37,14 @@ async def _fc_search(query: str) -> str:
         from ddgs import DDGS
         results = await asyncio.get_event_loop().run_in_executor(
             None,
-            lambda: list(DDGS().text(query[:500], max_results=8))
+            lambda: list(DDGS().text(query[:500], max_results=AGENT_SEARCH_MAX_RESULTS))
         )
         if results:
             parts = []
-            for r in results:
+            for r in results[:AGENT_SEARCH_MAX_RESULTS]:
                 title = r.get("title", "")
                 url   = r.get("href", "")
-                body  = r.get("body", "")[:600]
+                body  = r.get("body", "")[:AGENT_SEARCH_SNIPPET_CHARS]
                 if url:
                     parts.append(f"### {title}\nURL: {url}\n{body}".strip())
             if parts:
@@ -58,7 +61,7 @@ async def _fc_search(query: str) -> str:
             async with aiohttp.ClientSession() as s:
                 async with s.post(
                     FIRECRAWL_SEARCH_URL,
-                    json={"query": query[:500], "limit": 6,
+                    json={"query": query[:500], "limit": AGENT_SEARCH_MAX_RESULTS,
                           "sources": [{"type": "web"}]},
                     headers=hdrs,
                     timeout=aiohttp.ClientTimeout(total=_SEARCH_TIMEOUT),
@@ -69,10 +72,10 @@ async def _fc_search(query: str) -> str:
                         if isinstance(results, dict):
                             results = results.get("results", []) or results.get("web", [])
                         parts = []
-                        for r in results[:6]:
+                        for r in results[:AGENT_SEARCH_MAX_RESULTS]:
                             title = r.get("title", "")
                             url   = r.get("url", "")
-                            body  = (r.get("markdown") or r.get("description") or "")[:600]
+                            body  = (r.get("markdown") or r.get("description") or "")[:AGENT_SEARCH_SNIPPET_CHARS]
                             if url:
                                 parts.append(f"### {title}\nURL: {url}\n{body}".strip())
                         return "\n\n".join(parts) or "No results."
@@ -102,7 +105,7 @@ async def _fc_scrape(url: str) -> str:
                 if resp.status == 200:
                     text = (await resp.text()).strip()
                     if len(text) > 200:
-                        return text[:8000]
+                        return text[:AGENT_SCRAPE_MAX_CHARS]
     except Exception as e:
         logger.warning(f"Jina Reader scrape {url!r}: {e}")
         last_err = f"Jina: {type(e).__name__}"
@@ -120,7 +123,7 @@ async def _fc_scrape(url: str) -> str:
                 ) as resp:
                     if resp.status == 200:
                         d = (await resp.json()).get("data") or {}
-                        return (d.get("markdown") or d.get("content") or "")[:8000]
+                        return (d.get("markdown") or d.get("content") or "")[:AGENT_SCRAPE_MAX_CHARS]
                     if resp.status in (401, 402):
                         await remove_key(key, resp.status)
         except Exception as e:
@@ -236,12 +239,22 @@ async def _download_bytes(url: str, max_bytes: int = _TG_MAX_BYTES) -> Optional[
 
 
 async def _image_is_relevant(img_bytes: bytes, description: str) -> bool:
-    """Ask OmniRoute vision if this image matches the description."""
+    """Check if image matches description — cheap Vision (NVIDIA NIM) first to preserve Antigravity quota."""
+    check_prompt = (
+        f"Does this image show or relate to: {description}? "
+        "Reply with only YES or NO."
+    )
+    try:
+        from services.nvidia_vision import analyze_image as nvidia_analyze_image
+        nv_answer = await nvidia_analyze_image(img_bytes, check_prompt)
+        if nv_answer and nv_answer.strip().upper().startswith(("YES", "NO")):
+            return nv_answer.strip().upper().startswith("YES")
+    except Exception:
+        pass
     try:
         answer = await analyze_image_with_omniroute(
             img_bytes,
-            f"Does this image show or relate to: {description}? "
-            "Reply with only YES or NO.",
+            check_prompt,
             max_tokens=256,
             timeout=30,
         )

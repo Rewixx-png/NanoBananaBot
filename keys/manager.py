@@ -165,40 +165,77 @@ async def load_groq_keys():
 
 
 async def load_firecrawl_keys():
-    """Load live Firecrawl keys, highest remaining credits first."""
-    rows = await _live_rows('Firecrawl')
+    """Load live Firecrawl keys (env + KeyHunter keys & firecrawl_keys tables), richest credits first."""
+    candidates: dict[str, int] = {}
 
     def _credits(info: str) -> int:
         # info looks like "Firecrawl LIVE · 85585/100000 credits"
-        m = re.search(r'(\d+)/\d+\s*credits', info)
-        return int(m.group(1)) if m else 0
+        m = re.search(r'(\d+)\s*/\s*\d+\s*credits', info or '')
+        return int(m.group(1)) if m else -1
 
-    ordered = [key for key, _ in sorted(rows, key=lambda row: _credits(row[1]), reverse=True)]
-    return list(dict.fromkeys([*ordered, *_env_keys('FIRECRAWL_API_KEY', 'FIRECRAWL_KEYS')]))
+    # 1. Explicit env keys (highest priority when user/admin pins verified keys)
+    env_keys = _env_keys('FIRECRAWL_API_KEY', 'FIRECRAWL_KEYS')
+    for idx, key in enumerate(env_keys):
+        candidates[key] = 10_000_000 - idx
+
+    # 2. KeyHunter `keys` table (service='Firecrawl', is_live=1)
+    rows = await _live_rows('Firecrawl')
+    for key, info in rows:
+        cr = _credits(info)
+        if cr == 0:
+            continue  # skip exhausted 0/N credits keys
+        if key not in candidates or cr > candidates[key]:
+            candidates[key] = cr
+
+    # 3. KeyHunter dedicated `firecrawl_keys` table (if present)
+    if os.path.exists(KEYHUNTER_DB):
+        try:
+            async with aiosqlite.connect(KEYHUNTER_DB, timeout=3) as db:
+                async with db.execute(
+                    "SELECT key, credits FROM firecrawl_keys WHERE is_dead=0 AND COALESCE(credits, 0) > 0 ORDER BY credits DESC"
+                ) as cur:
+                    fk_rows = await cur.fetchall()
+            for key, cr in fk_rows:
+                if not key or _is_dead(key):
+                    continue
+                cr_val = int(cr or 0)
+                if key not in candidates or cr_val > candidates[key]:
+                    candidates[key] = cr_val
+        except Exception as e:
+            logging.debug(f'KeyHunter firecrawl_keys query skipped: {type(e).__name__}: {e}')
+
+    ordered = [key for key, _ in sorted(candidates.items(), key=lambda item: item[1], reverse=True)]
+    return ordered
 
 
 async def load_suno_keys():
-    """Live Suno (sunoapi.org) keys, richest wallet first.
+    """Live Suno (sunoapi.org) keys: explicit env keys first, then KeyHunter richest first.
 
     One V6 generation costs ~12 credits, so ordering by balance matters: most
     scraped keys hold 2-10 credits and can only serve as a fallback.
     """
+    env_keys = _env_keys('SUNO_API_KEY', 'SUNO_KEYS')
     rows = await _live_rows('Suno')
 
     def _credits(info: str) -> float:
         m = re.search(r'([\d.]+)\s*credits', info)
         return float(m.group(1)) if m else 0.0
 
-    return [key for key, _ in sorted(rows, key=lambda row: _credits(row[1]), reverse=True)]
+    db_keys = [key for key, _ in sorted(rows, key=lambda row: _credits(row[1]), reverse=True)]
+    return list(dict.fromkeys([*env_keys, *db_keys]))
 
 
 async def _retire_in_db(key: str) -> None:
-    """Flip is_live=0 so the pool stops handing out a key that came back 401/402."""
+    """Flip is_live=0 (and firecrawl_keys.is_dead=1) so the pool stops handing out a key that came back 401/402."""
     if not os.path.exists(KEYHUNTER_DB):
         return
     try:
         async with aiosqlite.connect(KEYHUNTER_DB, timeout=3) as db:
             await db.execute("UPDATE keys SET is_live=0 WHERE key=? AND is_live=1", (key,))
+            try:
+                await db.execute("UPDATE firecrawl_keys SET is_dead=1, credits=0 WHERE key=? AND is_dead=0", (key,))
+            except Exception:
+                pass
             await db.commit()
         logging.info(f"Ключ {key[:10]}... помечен мёртвым в KeyHunter (401/402/400).")
     except Exception as e:

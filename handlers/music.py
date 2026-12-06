@@ -9,6 +9,7 @@ import logging
 import re
 import uuid
 from html import escape
+from typing import Optional
 
 from aiogram import Router, F, types
 from aiogram.filters import Command
@@ -45,6 +46,7 @@ from handlers.music_ui import (
     music_model_text,
     music_provider_keyboard,
     music_provider_text,
+    music_error_text,
     suno_cancel_keyboard as _suno_cancel_keyboard,
     suno_meta_keyboard as _suno_meta_keyboard,
     suno_meta_text,
@@ -1079,6 +1081,25 @@ async def music_suno_meta_callback(callback: types.CallbackQuery, state: FSMCont
         await _send_suno_result(callback.message.bot, meta, state)
 
 
+async def _show_music_error(
+    callback: types.CallbackQuery,
+    heading: str,
+    error: Optional[str],
+    fallback: str,
+) -> None:
+    text = music_error_text(heading, error or fallback)
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=None)
+    except Exception:
+        await safe_send(
+            callback.message.bot.send_message,
+            chat_id=callback.message.chat.id,
+            text=text,
+            parse_mode="HTML",
+            **_reply_kwargs(getattr(callback.message, "message_thread_id", None)),
+        )
+
+
 @music_router.callback_query(F.data.startswith("sunogen:"))
 async def suno_generate_callback(callback: types.CallbackQuery, state: FSMContext):
     """Generate with Suno using the collected settings."""
@@ -1141,12 +1162,8 @@ async def suno_generate_callback(callback: types.CallbackQuery, state: FSMContex
         return
 
     if error or not tracks:
-        try:
-            logger.error(f'Suno generation failed: {error}')
-            await callback.message.edit_text(
-                "<b>Ошибка Suno.</b> Попробуй ещё раз.", parse_mode="HTML", reply_markup=None)
-        except Exception:
-            pass
+        logger.error(f'Suno generation failed: {error or "empty tracks"}')
+        await _show_music_error(callback, "Ошибка Suno", error, "Suno не вернул треки.")
         return
 
     meta = {
@@ -1198,11 +1215,8 @@ async def lyria_generate_callback(callback: types.CallbackQuery):
     )
 
     if error:
-        try:
-            await callback.message.edit_text(
-                "<b>Ошибка генерации.</b> Попробуй ещё раз.", parse_mode="HTML")
-        except Exception:
-            pass
+        logger.error(f'Lyria generation failed: {error}')
+        await _show_music_error(callback, "Ошибка генерации", error, "Неизвестная ошибка Lyria.")
         return
 
     reply_kwargs = _reply_kwargs(d.get('message_thread_id'))

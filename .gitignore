@@ -6,6 +6,8 @@ bot_data.db
 .aider*
 bot.log
 *.log
+*.log.*
+.pytest_cache/
 models/
 .env
 *.mp4

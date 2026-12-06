@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import re as _re
 from services.deepseek_service import deepseek_text
+from services.omniroute_service import is_omniroute_configured, omniroute_text
 
 from config import DEEPSEEK_MODEL, GEMINI_MULTIMODAL_MODEL, GEMINI_TEXT_TIMEOUT, MAX_HISTORY_MESSAGES
 from database import get_history, save_history
@@ -112,13 +114,26 @@ async def generate_text_with_gemini(prompt: str, chat_id: int, username: str='',
                         fallback_prompt,
                         system_prompt=_build_text_system_prompt(allow_web_directive=allow_web_directive, is_owner=is_owner),
                         temperature=0.8,
-                        max_tokens=300,
+                        max_tokens=500,
                     )
                     if fallback:
                         logging.warning("DeepSeek failed; used Groq fallback")
                         return fallback
                 except Exception as fallback_error:
                     logging.error(f"Groq fallback failed: {type(fallback_error).__name__}: {fallback_error}", exc_info=True)
+            if is_omniroute_configured():
+                try:
+                    omni_fallback = await omniroute_text(
+                        prompt=call_contents[-1]['parts'][0]['text'] if call_contents else prompt,
+                        system_prompt=_build_text_system_prompt(allow_web_directive=allow_web_directive, is_owner=is_owner),
+                        max_tokens=1200 if web_context else 600,
+                        timeout=GEMINI_TEXT_TIMEOUT,
+                    )
+                    if omni_fallback:
+                        logging.warning("DeepSeek failed; used OmniRoute fallback")
+                        return omni_fallback
+                except Exception as omni_error:
+                    logging.error(f"OmniRoute fallback failed: {type(omni_error).__name__}: {omni_error}", exc_info=True)
             return f"DeepSeek не ответил: {type(error).__name__}: {error}"
         return text
 
@@ -200,14 +215,45 @@ async def generate_bull_roast(name: str, username: str = '') -> list:
 9. Про магазин/улицу/бытовую ситуацию где мамаша позорится
 10. Финальный убийца — самое длинное, злобное, запоминающееся"""
 
-    text = await deepseek_text(
-        prompt=user_prompt, system_prompt=system,
-        model=DEEPSEEK_MODEL, temperature=1.5, max_tokens=2000, timeout=20,
-    )
+    text = None
+    try:
+        text = await deepseek_text(
+            prompt=user_prompt, system_prompt=system,
+            model=DEEPSEEK_MODEL, temperature=1.5, max_tokens=2000, timeout=20,
+        )
+    except Exception as ds_err:
+        logging.warning(f"generate_bull_roast DeepSeek failed: {type(ds_err).__name__}: {ds_err}")
+    if not text:
+        try:
+            from services.groq_service import generate_text_with_groq
+            text = await generate_text_with_groq(
+                user_prompt,
+                system_prompt=system,
+                temperature=1.2,
+                max_tokens=2000,
+            )
+        except Exception as groq_err:
+            logging.warning(f"generate_bull_roast Groq failed: {type(groq_err).__name__}: {groq_err}")
+    if not text and is_omniroute_configured():
+        try:
+            text = await omniroute_text(
+                prompt=user_prompt,
+                system_prompt=system,
+                temperature=1.2,
+                max_tokens=2048,
+                timeout=35,
+            )
+        except Exception as omni_err:
+            logging.warning(f"generate_bull_roast OmniRoute failed: {type(omni_err).__name__}: {omni_err}")
     if text:
-        lines = [l.strip() for l in text.splitlines() if l.strip()][:10]
-        return lines if lines else ['DeepSeek ничего не придумал, жалкий.']
-    return ['DeepSeek недоступен, иди нахуй.']
+        lines = []
+        for raw_line in text.splitlines():
+            cleaned = _re.sub(r'^\s*(?:\d+[.)]\s*|[-•*]\s*)', '', raw_line).strip().strip('"«»')
+            if cleaned:
+                lines.append(cleaned)
+        lines = lines[:10]
+        return lines if lines else ['Провайдеры ничего не выдали, попробуй ещё раз.']
+    return ['DeepSeek (и резервные провайдеры) сейчас недоступны — проверь DEEPSEEK_BASE_URL.']
 
 
 async def translate_to_english(prompt: str) -> str:

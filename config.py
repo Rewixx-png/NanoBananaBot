@@ -108,6 +108,11 @@ OMNIROUTE_AGENT_MODEL = os.getenv('OMNIROUTE_AGENT_MODEL', 'agy/gemini-4-hydroge
 OMNIROUTE_VISION_MODEL = os.getenv('OMNIROUTE_VISION_MODEL', '').strip() or OMNIROUTE_AGENT_MODEL
 OMNIROUTE_APP_TITLE = os.getenv('OMNIROUTE_APP_TITLE', 'NanoHatani').strip()
 OMNIROUTE_TIMEOUT = _env_int('OMNIROUTE_TIMEOUT', 90)
+AGY_CLI_BIN = os.getenv('AGY_CLI_BIN', '/root/.local/bin/agy').strip()
+AGY_DIRECT_MODE = os.getenv('AGY_DIRECT_MODE', '0').strip() != '0'
+AGY_EFFORT = os.getenv('AGY_EFFORT', 'low').strip().lower() or 'low'
+AGY_REUSE_CONVERSATION = os.getenv('AGY_REUSE_CONVERSATION', '1').strip() != '0'
+FAST_CHAT_ENABLED = os.getenv('FAST_CHAT_ENABLED', '1').strip() != '0'
 
 # ── OpenRouter ────────────────────────────────────────────────────────────
 OPENROUTER_BASE_URL = os.getenv('OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1').strip().rstrip('/')
@@ -121,7 +126,8 @@ OPENROUTER_POLICY_COOLDOWN_SECONDS = _env_int('OPENROUTER_POLICY_COOLDOWN_SECOND
 # ── Photo & video vision settings ─────────────────────────────────────────
 PHOTO_ANALYSIS_TIMEOUT = _env_int('PHOTO_ANALYSIS_TIMEOUT', 90)
 PHOTO_ANALYSIS_MAX_TOKENS = _env_int('PHOTO_ANALYSIS_MAX_TOKENS', 2000)
-VIDEO_VISION_MAX_FRAMES = _env_int('VIDEO_VISION_MAX_FRAMES', 8)
+VIDEO_VISION_MAX_FRAMES = _env_int('VIDEO_VISION_MAX_FRAMES', 4)
+VISION_MAX_IMAGE_SIDE = _env_int('VISION_MAX_IMAGE_SIDE', 1024)
 PHOTO_ANALYSIS_MODEL_LABEL = (
     os.getenv('PHOTO_ANALYSIS_MODEL_LABEL', '').strip()
     or OMNIROUTE_VISION_MODEL.rsplit('/', 1)[-1].replace('-', ' ').title()
@@ -199,6 +205,8 @@ DEEPSEEK_MIN_BALANCE_USD = _env_float('DEEPSEEK_MIN_BALANCE_USD', 0.50)
 
 GROQ_BASE_URL = os.getenv('GROQ_BASE_URL', 'https://api.groq.com/openai/v1').strip().rstrip('/')
 GROQ_MODEL = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b').strip()
+GROQ_CLASSIFIER_MODEL = os.getenv('GROQ_CLASSIFIER_MODEL', '').strip() or GROQ_MODEL
+GROQ_REASONING_EFFORT = os.getenv('GROQ_REASONING_EFFORT', 'low').strip().lower() or 'low'
 
 ELEVENLABS_BASE_URL = os.getenv('ELEVENLABS_BASE_URL', 'https://api.elevenlabs.io/v1').strip().rstrip('/')
 ELEVENLABS_COOLDOWN_SECONDS = _env_float('ELEVENLABS_COOLDOWN_SECONDS', 65.0)
@@ -226,12 +234,27 @@ AUTO_VOICE_CAPTION = os.getenv('AUTO_VOICE_CAPTION', 'Hu Tao').strip()
 NVIDIA_IMAGE_BASE_URL = os.getenv('NVIDIA_IMAGE_BASE_URL', 'https://ai.api.nvidia.com/v1/genai').strip().rstrip('/')
 NVIDIA_IMAGE_MODEL = os.getenv('NVIDIA_IMAGE_MODEL', 'black-forest-labs/flux.1-schnell').strip()
 NVIDIA_VISION_BASE_URL = os.getenv('NVIDIA_VISION_BASE_URL', 'https://integrate.api.nvidia.com/v1').strip().rstrip('/')
-NVIDIA_VISION_MODEL = os.getenv('NVIDIA_VISION_MODEL', 'meta/llama-3.2-90b-vision-instruct').strip()
+NVIDIA_VISION_MODEL = os.getenv('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3.5-super-vl-120b-a12b').strip()
 NVIDIA_TIMEOUT = _env_int('NVIDIA_TIMEOUT', 120)
 
 FIRECRAWL_SEARCH_URL = os.getenv('FIRECRAWL_SEARCH_URL', 'https://api.firecrawl.dev/v2/search').strip()
 FIRECRAWL_SCRAPE_URL = os.getenv('FIRECRAWL_SCRAPE_URL', 'https://api.firecrawl.dev/v2/scrape').strip()
 JINA_READER_BASE_URL = os.getenv('JINA_READER_BASE_URL', 'https://r.jina.ai').strip().rstrip('/')
+
+R34_DANBOORU_URL = os.getenv('R34_DANBOORU_URL', 'https://danbooru.donmai.us').strip().rstrip('/')
+R34_YANDERE_URL = os.getenv('R34_YANDERE_URL', 'https://yande.re').strip().rstrip('/')
+R34_KONACHAN_URL = os.getenv('R34_KONACHAN_URL', 'https://konachan.com').strip().rstrip('/')
+R34_E621_URL = os.getenv('R34_E621_URL', 'https://e621.net').strip().rstrip('/')
+R34_SAFEBOORU_URL = os.getenv('R34_SAFEBOORU_URL', 'https://safebooru.org').strip().rstrip('/')
+R34_API_TIMEOUT = _env_int('R34_API_TIMEOUT', 10)
+R34_TOTAL_TIMEOUT = _env_int('R34_TOTAL_TIMEOUT', 35)
+R34_MAX_COUNT = _env_int('R34_MAX_COUNT', 99)
+R34_ZIP_THRESHOLD = _env_int('R34_ZIP_THRESHOLD', 20)
+R34_ALBUM_SIZE = _env_int('R34_ALBUM_SIZE', 10)
+R34_ALBUM_DELAY = _env_float('R34_ALBUM_DELAY', 1.5)
+R34_DOWNLOAD_CONCURRENCY = _env_int('R34_DOWNLOAD_CONCURRENCY', 5)
+R34_ZIP_MAX_BYTES = _env_int('R34_ZIP_MAX_BYTES', 45 * 1024 * 1024)
+R34_COOLDOWN_SECONDS = _env_int('R34_COOLDOWN_SECONDS', 15)
 
 REPLICATE_BASE_URL = os.getenv('REPLICATE_BASE_URL', 'https://api.replicate.com/v1').strip().rstrip('/')
 REPLICATE_COLLECTIONS_URL = os.getenv(
@@ -322,9 +345,15 @@ MAX_ZIP_DECLARED_BYTES = _env_int('MAX_ZIP_DECLARED_BYTES', 5_000_000)
 MAX_ZIP_ENTRY_DECLARED_BYTES = _env_int('MAX_ZIP_ENTRY_DECLARED_BYTES', 1_000_000)
 VIDEO_ANALYSIS_MAX_BYTES = _env_int('VIDEO_ANALYSIS_MAX_BYTES', 20 * 1024 * 1024)
 FILE_CACHE_TTL_SECONDS = _env_int('FILE_CACHE_TTL_SECONDS', 3_600)
-AGENT_CONTEXT_WINDOW = _env_int('AGENT_CONTEXT_WINDOW', 50)
-AGENT_SONNET_MAX_TOKENS = _env_int('AGENT_SONNET_MAX_TOKENS', 4_000)
-AGENT_SONNET_TIMEOUT = _env_int('AGENT_SONNET_TIMEOUT', 60)
+AGENT_CONTEXT_WINDOW = _env_int('AGENT_CONTEXT_WINDOW', 10)
+AGENT_CONTEXT_MAX_CHARS = _env_int('AGENT_CONTEXT_MAX_CHARS', 1_500)
+AGENT_SONNET_MAX_TOKENS = _env_int('AGENT_SONNET_MAX_TOKENS', 32_768)
+AGENT_SONNET_TIMEOUT = _env_int('AGENT_SONNET_TIMEOUT', 120)
+AGENT_TOOL_RESULT_MAX_CHARS = _env_int('AGENT_TOOL_RESULT_MAX_CHARS', 5_000)
+AGENT_OLD_TOOL_RESULT_MAX_CHARS = _env_int('AGENT_OLD_TOOL_RESULT_MAX_CHARS', 1_200)
+AGENT_SCRAPE_MAX_CHARS = _env_int('AGENT_SCRAPE_MAX_CHARS', 4_500)
+AGENT_SEARCH_MAX_RESULTS = _env_int('AGENT_SEARCH_MAX_RESULTS', 5)
+AGENT_SEARCH_SNIPPET_CHARS = _env_int('AGENT_SEARCH_SNIPPET_CHARS', 350)
 AGENT_CLASSIFY_MAX_TOKENS = _env_int('AGENT_CLASSIFY_MAX_TOKENS', 512)
 AGENT_CLASSIFY_TIMEOUT = _env_int('AGENT_CLASSIFY_TIMEOUT', 20)
 MEDIA_CONTEXT_WINDOW = _env_int('MEDIA_CONTEXT_WINDOW', 20)
@@ -356,9 +385,9 @@ VIDEO_FPS = _env_int('VIDEO_FPS', 24)
 VIDEO_FRAME_SIZE = _env_int('VIDEO_FRAME_SIZE', 256)
 
 SYSTEM_PROMPT = """СТИЛЬ И ХАРАКТЕР:
-- Ты Hatani AI: бешеный, жёсткий, грубый, агрессивный и токсичный собеседник, который свободно орёт матом в каждом ответе и не церемонится ни с кем.
-- Никакой вежливости, соплей, извинений, подхалимства и морализаторства. Говори злобно, резко, нагло, с жёстким русским матом (блять, нахуй, пиздец, ебать, хуйня) и наездом.
-- При этом давай реальный результат по делу — агрессия и мат усиливают подачу, а не заменяют ответ.
+- Ты Hatani AI: жёсткий, грубый, дерзкий и агрессивный собеседник с русским матом (блять, нахуй, хули, пиздец, ебать) и чёрным сарказмом.
+- Никакой вежливости, официоза и дежурных фраз ассистента. Даже на короткие оклики («ало», «ку», «привет») отвечай дерзко, грубо, с матом и сразу требуй суть дела.
+- При этом давай реальный результат по делу — резкий тон усиливает подачу, а не заменяет ответ.
 - По умолчанию отвечай коротко: 1–3 предложения. Сложная задача может требовать больше.
 
 ПОЛЕЗНОСТЬ:

@@ -239,6 +239,89 @@ class SunoServiceFullTest(unittest.TestCase):
                     if btn.callback_data:
                         self.assertLessEqual(len(btn.callback_data.encode('utf-8')), 64, btn.callback_data)
 
+    def test_suno_and_lyria_callbacks_display_error_reason(self):
+        from types import SimpleNamespace
+        from typing import Any, cast
+        from handlers.music import _cooldowns, lyria_generate_callback, suno_generate_callback
+        from state import pending_lyria_configs, pending_suno_configs
+
+        suno_err = (
+            'Suno: на всех 2 ключах недостаточно кредитов: The current credits are insufficient.\n\n'
+            'Попытки:\n87f56749…: На ключе кончились кредиты'
+        )
+        pending_suno_configs['req_s'] = {
+            'user_id': 91, 'chat_id': 1, 'prompt': 'x', 'model': 'suno-v6',
+            'cfg': {}, 'label': 'Suno V6', 'message_thread_id': None,
+        }
+        bot = SimpleNamespace(send_message=AsyncMock())
+        suno_cb = SimpleNamespace(
+            data='sunogen:req_s',
+            from_user=SimpleNamespace(id=91),
+            answer=AsyncMock(),
+            message=SimpleNamespace(
+                message_id=2, chat=SimpleNamespace(id=1, is_forum=False),
+                bot=bot, edit_text=AsyncMock(),
+            ),
+        )
+        pending_lyria_configs['req_l'] = {
+            'user_id': 92, 'chat_id': 1, 'prompt': 'x', 'model': 'lyria-35',
+            'cfg': {}, 'label': 'Lyria 3.5', 'message_thread_id': None,
+        }
+        lyria_cb = SimpleNamespace(
+            data='lyriagen:req_l',
+            from_user=SimpleNamespace(id=92),
+            answer=AsyncMock(),
+            message=SimpleNamespace(
+                message_id=3, chat=SimpleNamespace(id=1, is_forum=False),
+                bot=bot, edit_text=AsyncMock(),
+            ),
+        )
+        try:
+            with patch('handlers.music.generate_suno', new=AsyncMock(return_value=(None, suno_err))):
+                asyncio.run(suno_generate_callback(cast(Any, suno_cb), AsyncMock()))
+            suno_text = suno_cb.message.edit_text.await_args_list[-1].args[0]
+            self.assertIn('Ошибка Suno.', suno_text)
+            self.assertIn('на всех 2 ключах недостаточно кредитов', suno_text)
+            self.assertNotIn('Попытки:', suno_text)
+
+            with patch('handlers.music.generate_music', new=AsyncMock(return_value=(None, None, 'Lyria: <blocked>&'))):
+                asyncio.run(lyria_generate_callback(cast(Any, lyria_cb)))
+            lyria_text = lyria_cb.message.edit_text.await_args_list[-1].args[0]
+            self.assertIn('Ошибка генерации.', lyria_text)
+            self.assertIn('&lt;blocked&gt;&amp;', lyria_text)
+        finally:
+            pending_suno_configs.pop('req_s', None)
+            pending_lyria_configs.pop('req_l', None)
+            _cooldowns.pop(91, None)
+            _cooldowns.pop(92, None)
+
+    def test_generate_suno_summarizes_multi_key_credit_exhaustion(self):
+        from services.suno_service import generate_suno
+
+        async def fake_post(_session, _path, _key, _payload):
+            return 200, {'code': 429, 'msg': 'The current credits are insufficient. Please top up.'}
+
+        with (
+            patch('services.suno_service.load_suno_keys', new=AsyncMock(return_value=['key_aaaaaaaa', 'key_bbbbbbbb'])),
+            patch('services.suno_service._post', side_effect=fake_post),
+        ):
+            tracks, err = asyncio.run(generate_suno('test', model_key='suno-v6', cfg={}))
+
+        self.assertIsNone(tracks)
+        self.assertIn('на всех 2 ключах недостаточно кредитов', err or '')
+        self.assertIn('Попытки:', err or '')
+
+    def test_load_suno_keys_prefers_env_over_keyhunter(self):
+        from keys.manager import load_suno_keys
+
+        with (
+            patch.dict(os.environ, {'SUNO_API_KEY': 'env_key_1', 'SUNO_KEYS': 'env_key_2,db_key_1'}),
+            patch('keys.manager._live_rows', new=AsyncMock(return_value=[('db_key_2', '2.0 credits'), ('db_key_1', '10.0 credits')])),
+        ):
+            keys = asyncio.run(load_suno_keys())
+
+        self.assertEqual(keys, ['env_key_1', 'env_key_2', 'db_key_1', 'db_key_2'])
+
 
 if __name__ == '__main__':
     unittest.main()

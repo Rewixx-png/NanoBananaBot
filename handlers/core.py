@@ -345,21 +345,36 @@ async def cmd_all(message: types.Message):
 
 @core_router.message(Command('bull'))
 async def cmd_bull(message: types.Message):
+    reply_kwargs: dict = {}
+    if message.chat.is_forum and message.message_thread_id:
+        reply_kwargs['message_thread_id'] = message.message_thread_id
     if not message.reply_to_message or not message.reply_to_message.from_user:
-        await message.reply('Реплаем на юзера используй, дебил.')
+        await message.reply('Реплаем на юзера используй, дебил.', **reply_kwargs)
         return
     target = message.reply_to_message.from_user
     if target.is_bot:
-        await message.reply('На бота нельзя, придурок.')
+        await message.reply('На бота нельзя, придурок.', **reply_kwargs)
         return
     name = target.first_name or 'Аноним'
     username = target.username or ''
     lines = await generate_bull_roast(name, username)
     reply_to_id = message.reply_to_message.message_id
+    from handlers.common import safe_send
     for line in lines:
-        await message.bot.send_message(
-            chat_id=message.chat.id,
-            text=line,
-            reply_to_message_id=reply_to_id,
-        )
+        try:
+            await safe_send(
+                message.bot.send_message,
+                chat_id=message.chat.id,
+                text=line,
+                reply_to_message_id=reply_to_id,
+                **reply_kwargs,
+            )
+        except Exception as err:
+            logger.warning(f"cmd_bull send_message failed: {type(err).__name__}: {err}")
+            await safe_send(
+                message.bot.send_message,
+                chat_id=message.chat.id,
+                text=line,
+                **reply_kwargs,
+            )
         await asyncio.sleep(0.3)

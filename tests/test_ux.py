@@ -1607,6 +1607,7 @@ class UxContractsTest(unittest.TestCase):
         omni = AsyncMock(return_value="false")
         deepseek = AsyncMock(return_value="false")
         with (
+            patch("services.groq_service.generate_text_with_groq", new=AsyncMock(return_value=None)),
             patch.object(agent_loop, "omniroute_text", omni),
             patch.object(agent_loop, "deepseek_text", deepseek, create=True),
         ):
