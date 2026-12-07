@@ -238,8 +238,17 @@ def _extract_stream_tool_preview(tool_calls_by_idx: dict[int, dict[str, Any]]) -
 async def _collect_sse_completion(
     resp: aiohttp.ClientResponse,
     progress_cb: Optional[Any] = None,
+    *,
+    first_data_timeout: Optional[float] = None,
+    idle_data_timeout: Optional[float] = None,
 ) -> dict:
-    """Aggregate an OpenAI-compatible SSE stream into a standard chat completion dict."""
+    """Aggregate an OpenAI-compatible SSE stream into a standard chat completion dict.
+
+    ``first_data_timeout`` bounds waiting for the first real ``data:`` event with
+    choices (ignoring SSE comments like ``: keepalive`` so stalled relays fail fast).
+    """
+    import time as _time
+
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls_by_idx: dict[int, dict[str, Any]] = {}
@@ -247,6 +256,8 @@ async def _collect_sse_completion(
     buffer = ""
     content_chars = 0
     reasoning_chars = 0
+    got_data = False
+    last_data_ts = _time.monotonic()
 
     async def _emit_progress() -> None:
         if not progress_cb:
@@ -265,7 +276,23 @@ async def _collect_sse_completion(
         except Exception:
             pass
 
-    async for raw_chunk in resp.content.iter_any():
+    stream_done = False
+    stream_iter = resp.content.iter_any().__aiter__()
+    while True:
+        active_limit = idle_data_timeout if got_data else first_data_timeout
+        if active_limit is not None:
+            remaining = active_limit - (_time.monotonic() - last_data_ts)
+            if remaining <= 0:
+                raise asyncio.TimeoutError("SSE stream stalled without data events")
+            try:
+                raw_chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=remaining)
+            except StopAsyncIteration:
+                break
+        else:
+            try:
+                raw_chunk = await stream_iter.__anext__()
+            except StopAsyncIteration:
+                break
         if not raw_chunk:
             continue
         buffer += raw_chunk.decode("utf-8", errors="replace")
@@ -276,8 +303,11 @@ async def _collect_sse_completion(
             if not line or not line.startswith("data:"):
                 continue
             payload_str = line[5:].strip()
-            if not payload_str or payload_str == "[DONE]":
+            if not payload_str:
                 continue
+            if payload_str == "[DONE]":
+                stream_done = True
+                break
             try:
                 chunk = json.loads(payload_str)
             except Exception:
@@ -285,6 +315,8 @@ async def _collect_sse_completion(
             choices = chunk.get("choices") or []
             if not choices:
                 continue
+            got_data = True
+            last_data_ts = _time.monotonic()
             choice = choices[0] or {}
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
@@ -333,6 +365,8 @@ async def _collect_sse_completion(
                     updated = True
         if updated:
             await _emit_progress()
+        if stream_done:
+            break
 
     content_text = "".join(content_parts)
     ordered_calls = [tool_calls_by_idx[idx] for idx in sorted(tool_calls_by_idx)]
@@ -415,23 +449,53 @@ async def omniroute_chat(
         base_payload["tools"] = tools
         base_payload["tool_choice"] = "auto"
 
+    import time as _time
+
     from utils import get_http_session
     session = await get_http_session()
     url = f"{OMNIROUTE_BASE_URL}/chat/completions"
-    headers = _omniroute_headers()
-    req_timeout = aiohttp.ClientTimeout(total=effective_timeout)
+    base_headers = _omniroute_headers()
     last_error = "provider returned no response"
+    is_subq_savant = "subq-savant" in effective_model.lower()
     use_stream = bool(stream or progress_cb is not None)
     current_max_tokens = max_tokens
     total_attempts = max(1, retries + 1)
 
     for attempt in range(total_attempts):
         payload = {**base_payload, "max_tokens": current_max_tokens, "stream": use_stream}
+        headers = {**base_headers, "Connection": "close"} if attempt > 0 else base_headers
+        # For subq-savant relays that periodically stall behind `: keepalive` pings,
+        # bound time-to-first-data on early attempts so we quickly re-route to a healthy worker
+        # while still allowing long generations once tokens begin flowing.
+        is_last_attempt = attempt >= total_attempts - 1
+        ttft_limit: Optional[float] = None
+        attempt_total = effective_timeout
+        if is_subq_savant and effective_timeout >= 45:
+            if use_stream:
+                ttft_limit = float(min(effective_timeout, 55 if is_last_attempt else 32))
+            elif not is_last_attempt:
+                attempt_total = min(effective_timeout, 35)
+        req_timeout = aiohttp.ClientTimeout(
+            total=attempt_total,
+            connect=min(15, attempt_total),
+            sock_read=min(attempt_total, 45) if use_stream else None,
+        )
+        attempt_started = _time.monotonic()
         try:
             async with session.post(url, json=payload, headers=headers, timeout=req_timeout) as resp:
                 if resp.status == 200:
                     if use_stream:
-                        data = await _collect_sse_completion(resp, progress_cb=progress_cb)
+                        rem_ttft = (
+                            max(1.0, ttft_limit - (_time.monotonic() - attempt_started))
+                            if ttft_limit is not None
+                            else None
+                        )
+                        data = await _collect_sse_completion(
+                            resp,
+                            progress_cb=progress_cb,
+                            first_data_timeout=rem_ttft,
+                            idle_data_timeout=min(float(effective_timeout), 45.0) if is_subq_savant else None,
+                        )
                     else:
                         data = await resp.json(content_type=None)
                     choices = data.get("choices") or []
@@ -442,13 +506,25 @@ async def omniroute_chat(
                         if not has_output and first_choice.get("finish_reason") == "length" and attempt < total_attempts - 1:
                             current_max_tokens = min(max(current_max_tokens * 2, 16_384), 65_536)
                             last_error = "ответ обрезан по лимиту токенов (finish=length)"
+                            logger.warning(
+                                "OmniRoute %s attempt %d/%d (stream=%s) hit length without output; retrying with max_tokens=%d",
+                                effective_model, attempt + 1, total_attempts, use_stream, current_max_tokens,
+                            )
                             continue
                         return data
                     last_error = "успешный ответ не содержит choices"
+                    logger.warning(
+                        "OmniRoute %s attempt %d/%d (stream=%s) failed: %s",
+                        effective_model, attempt + 1, total_attempts, use_stream, last_error,
+                    )
                     use_stream = not use_stream
                 else:
                     body = await resp.text()
                     last_error = f"HTTP {resp.status}: {body[:500]}"
+                    logger.warning(
+                        "OmniRoute %s attempt %d/%d (stream=%s) failed: %s",
+                        effective_model, attempt + 1, total_attempts, use_stream, last_error,
+                    )
                     if (
                         resp.status == 400
                         and "temperature" in body.lower()
@@ -464,12 +540,23 @@ async def omniroute_chat(
                         # flip to SSE streaming on retry to receive deltas directly.
                         use_stream = True
         except asyncio.TimeoutError:
-            last_error = f"таймаут после {effective_timeout} секунд"
+            elapsed_s = int(round(_time.monotonic() - attempt_started))
+            last_error = f"таймаут после {elapsed_s or attempt_total} секунд"
+            logger.warning(
+                "OmniRoute %s attempt %d/%d (stream=%s) timed out after %ds",
+                effective_model, attempt + 1, total_attempts, use_stream, elapsed_s or attempt_total,
+            )
+            if use_stream and not is_subq_savant:
+                use_stream = False
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "OmniRoute %s attempt %d/%d (stream=%s) error: %s",
+                effective_model, attempt + 1, total_attempts, use_stream, last_error,
+            )
 
         if attempt < total_attempts - 1:
-            await asyncio.sleep(min(2 * (attempt + 1), 5))
+            await asyncio.sleep(min(1.5 * (attempt + 1), 3))
 
     raise RuntimeError(f"OmniRoute {effective_model}: {last_error}")
 

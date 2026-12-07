@@ -182,7 +182,7 @@ async def _sonnet_call(
                 "max_tokens": current_max_tokens,
                 "tools": tools,
                 "timeout": AGENT_SONNET_TIMEOUT,
-                "retries": 1,
+                "retries": 2,
             }
             if progress_cb is not None:
                 call_kwargs["progress_cb"] = progress_cb
@@ -193,10 +193,22 @@ async def _sonnet_call(
                 raise RuntimeError(f'OmniRoute ({OMNIROUTE_AGENT_MODEL}) не ответил')
         except Exception as error:
             errors.append(f"{type(error).__name__}: {error}")
+            logger.warning(
+                "agent: OmniRoute %s attempt %d failed [%.1fs]: %s: %s",
+                OMNIROUTE_AGENT_MODEL,
+                attempt + 1,
+                _t.monotonic() - started,
+                type(error).__name__,
+                error,
+            )
+            had_conv = bool(active_conv_id)
             active_conv_id = ""
-            if attempt < 1:
+            # omniroute_chat already handles transport retries internally; only retry outer loop
+            # when resetting a stale conversation_id (agy direct mode).
+            if had_conv and attempt < 1:
                 await asyncio.sleep(2)
-            continue
+                continue
+            break
 
         choice = (data.get("choices") or [{}])[0]
         finish_reason = choice.get("finish_reason", "?")

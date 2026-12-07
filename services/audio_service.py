@@ -7,6 +7,7 @@ from typing import Tuple, Optional
 from config import GEMINI_MULTIMODAL_MODEL
 from keys import load_keys, remove_key
 from shared_types import _models_cache, _MODELS_CACHE_TTL, _pretty_model_name, _build_text_system_prompt, _gemini_url, _gemini_headers, gemini_post, gemini_text_of
+from utils import http_session
 
 logger = logging.getLogger(__name__)
 

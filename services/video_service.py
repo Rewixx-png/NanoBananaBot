@@ -27,6 +27,7 @@ from keys import load_keys
 from services.omniroute_service import analyze_video_with_omniroute, is_omniroute_configured
 from services.security_utils import is_safe_url
 from shared_types import _models_cache, _MODELS_CACHE_TTL, _pretty_model_name, _gemini_url, _gemini_headers, gemini_post, gemini_text_of
+from utils import http_session
 
 logger = logging.getLogger(__name__)
 async def generate_video_with_gemini(prompt: str, video_path: str) -> str:

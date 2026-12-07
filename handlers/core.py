@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import random as _random
 from aiogram import F, Router, types
 from aiogram.filters import Command
@@ -10,6 +11,7 @@ from database import save_history
 from utils import check_membership
 from services.gemini_text import generate_bull_roast
 
+logger = logging.getLogger(__name__)
 core_router = Router()
 PUBLIC_COMMANDS = [
     BotCommand(command="start", description="Главное меню"),

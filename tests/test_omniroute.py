@@ -744,6 +744,94 @@ class OmniRouteIntegrationTest(unittest.TestCase):
         self.assertNotIn("thinking", sent_payloads[0])
         self.assertGreaterEqual(sent_payloads[0]["max_tokens"], 1024)
 
+    def test_collect_sse_completion_stops_immediately_on_done_without_waiting_for_eof(self):
+        import services.omniroute_service as omniroute
+
+        hung = False
+
+        class HangingAfterDoneContent:
+            async def iter_any(self):
+                nonlocal hung
+                yield 'data: {"choices":[{"index":0,"delta":{"content":"Привет"},"finish_reason":"stop"}]}\n\n'.encode("utf-8")
+                yield b"data: [DONE]\n\n"
+                hung = True
+                raise AssertionError("iter_any should not be polled after data: [DONE]")
+
+        resp = SimpleNamespace(content=HangingAfterDoneContent())
+        data = asyncio.run(omniroute._collect_sse_completion(cast(Any, resp)))
+        self.assertFalse(hung)
+        self.assertEqual(data["choices"][0]["message"]["content"], "Привет")
+
+    def test_collect_sse_completion_times_out_when_only_keepalive_comments_arrive(self):
+        import services.omniroute_service as omniroute
+
+        class KeepaliveOnlyContent:
+            async def iter_any(self):
+                for _ in range(10):
+                    await asyncio.sleep(0.05)
+                    yield b": keepalive\n\n"
+
+        resp = SimpleNamespace(content=KeepaliveOnlyContent())
+        with self.assertRaises(asyncio.TimeoutError):
+            asyncio.run(omniroute._collect_sse_completion(
+                cast(Any, resp),
+                first_data_timeout=0.12,
+            ))
+
+    def test_omniroute_chat_retries_with_fresh_connection_on_sse_timeout(self):
+        import services.omniroute_service as omniroute
+
+        sent_headers = []
+        sent_payloads = []
+
+        class OkSseContent:
+            async def iter_any(self):
+                yield 'data: {"choices":[{"index":0,"delta":{"content":"Ок"},"finish_reason":"stop"}]}\n\n'.encode("utf-8")
+                yield b"data: [DONE]\n\n"
+
+        class OkSseResp:
+            status = 200
+            content = OkSseContent()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class TimeoutResp:
+            async def __aenter__(self):
+                raise asyncio.TimeoutError()
+
+            async def __aexit__(self, *args):
+                return False
+
+        responses = [TimeoutResp(), OkSseResp()]
+
+        class FakeSession:
+            def post(self, url, json=None, headers=None, timeout=None):
+                sent_payloads.append(dict(json or {}))
+                sent_headers.append(dict(headers or {}))
+                return responses.pop(0)
+
+        with (
+            patch.object(omniroute, "AGY_DIRECT_MODE", False),
+            patch.object(omniroute, "OMNIROUTE_BASE_URL", "https://example.invalid/v1"),
+            patch.object(omniroute, "OMNIROUTE_API_KEY", "test-key"),
+            patch("utils.get_http_session", new=AsyncMock(return_value=FakeSession())),
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            res = asyncio.run(omniroute.omniroute_chat(
+                messages=[{"role": "user", "content": "Спасибо"}],
+                model="subq-savant-1.4",
+                progress_cb=lambda _info: None,
+                retries=2,
+            ))
+
+        self.assertEqual(res["choices"][0]["message"]["content"], "Ок")
+        self.assertEqual([p["stream"] for p in sent_payloads], [True, True])
+        self.assertEqual(sent_headers[1].get("Connection"), "close")
+
 
 class NoHardcodeAuditTest(unittest.TestCase):
     def test_no_hardcoded_secrets_or_personal_ids_in_source(self):
