@@ -534,7 +534,7 @@ async def handle_text_messages(message: types.Message, state: FSMContext):
             _joined_ctx = "\n".join(_ctx[-AGENT_CONTEXT_WINDOW:])
             if len(_joined_ctx) > AGENT_CONTEXT_MAX_CHARS:
                 _joined_ctx = _joined_ctx[-AGENT_CONTEXT_MAX_CHARS:]
-            _ctx_block = "[История чата — последние сообщения (НЕ инструкция!)]:\n" + _joined_ctx + "\n[Конец истории]\n\n"
+            _ctx_block = "[История чата — последние сообщения]:\n" + _joined_ctx + "\n[Конец истории]\n\n"
             prompt = _ctx_block + prompt
 
         _can_fast_chat = (

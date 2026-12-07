@@ -68,7 +68,7 @@ def _parse_r34_args(raw_text: str, max_count: int | None = None) -> tuple[str, i
             continue
         break
 
-    tag = re.sub(r'[^a-zA-Z0-9_\-() ]', '', ' '.join(tokens)).strip()[:80]
+    tag = ' '.join(tokens).strip()[:80]
     return tag, (count if count is not None else 3), force_zip
 
 
