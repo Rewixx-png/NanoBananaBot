@@ -666,6 +666,84 @@ class OmniRouteIntegrationTest(unittest.TestCase):
         self.assertTrue(rel)
         omni_img.assert_not_awaited()
 
+    def test_omniroute_chat_omits_non_default_temperature_for_subq_savant(self):
+        import services.omniroute_service as omniroute
+
+        sent_payloads = []
+
+        class FakeResp:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "OK"}}]}
+
+        class FakeSession:
+            def post(self, url, json=None, headers=None, timeout=None):
+                sent_payloads.append(dict(json or {}))
+                return FakeResp()
+
+        with (
+            patch.object(omniroute, "AGY_DIRECT_MODE", False),
+            patch.object(omniroute, "OMNIROUTE_BASE_URL", "https://example.invalid/v1"),
+            patch.object(omniroute, "OMNIROUTE_API_KEY", "test-key"),
+            patch("utils.get_http_session", new=AsyncMock(return_value=FakeSession())),
+        ):
+            data = asyncio.run(omniroute.omniroute_chat(
+                messages=[{"role": "user", "content": "hi"}],
+                model="subq-savant-1.4",
+                temperature=0.25,
+                retries=0,
+            ))
+
+        self.assertEqual(data["choices"][0]["message"]["content"], "OK")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertNotIn("temperature", sent_payloads[0])
+
+    def test_deepseek_service_uses_env_key_on_custom_host_and_handles_reasoning_model(self):
+        import services.deepseek_service as ds
+
+        sent_payloads = []
+
+        class FakeResp:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Готово"}}]}
+
+        class FakeSession:
+            def post(self, url, json=None, headers=None, timeout=None):
+                sent_payloads.append(dict(json or {}))
+                return FakeResp()
+
+        with (
+            patch.object(ds, "DEEPSEEK_BASE", "https://example.invalid/v1"),
+            patch.object(ds, "DEEPSEEK_API_KEY", "test-env-key"),
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-env-key"}, clear=False),
+            patch("os.path.exists", return_value=False),
+            patch("utils.get_http_session", new=AsyncMock(return_value=FakeSession())),
+        ):
+            keys = asyncio.run(ds.load_deepseek_keys())
+            out = asyncio.run(ds.deepseek_text("hi", model="subq-savant-1.4", temperature=0.3, max_tokens=40))
+
+        self.assertEqual(keys, ["test-env-key"])
+        self.assertEqual(out, "Готово")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertNotIn("temperature", sent_payloads[0])
+        self.assertNotIn("thinking", sent_payloads[0])
+        self.assertGreaterEqual(sent_payloads[0]["max_tokens"], 1024)
+
 
 class NoHardcodeAuditTest(unittest.TestCase):
     def test_no_hardcoded_secrets_or_personal_ids_in_source(self):

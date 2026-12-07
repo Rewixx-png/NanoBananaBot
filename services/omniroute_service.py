@@ -337,6 +337,14 @@ async def _collect_sse_completion(
     content_text = "".join(content_parts)
     ordered_calls = [tool_calls_by_idx[idx] for idx in sorted(tool_calls_by_idx)]
     if not content_text and not ordered_calls:
+        if finish_reason == "length":
+            return {
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "length",
+                    "message": {"role": "assistant", "content": ""},
+                }]
+            }
         return {"choices": []}
 
     message: dict[str, Any] = {
@@ -396,7 +404,12 @@ async def omniroute_chat(
         "max_tokens": max_tokens,
         "stream": False,
     }
-    if temperature is not None:
+    omit_temp = (
+        "subq-savant" in effective_model.lower()
+        and temperature is not None
+        and float(temperature) != 1.0
+    )
+    if temperature is not None and not omit_temp:
         base_payload["temperature"] = temperature
     if tools:
         base_payload["tools"] = tools
@@ -436,6 +449,14 @@ async def omniroute_chat(
                 else:
                     body = await resp.text()
                     last_error = f"HTTP {resp.status}: {body[:500]}"
+                    if (
+                        resp.status == 400
+                        and "temperature" in body.lower()
+                        and "temperature" in base_payload
+                        and attempt < total_attempts - 1
+                    ):
+                        base_payload.pop("temperature", None)
+                        continue
                     if resp.status in (400, 401, 403, 404):
                         break
                     if resp.status == 502 or "upstream_empty_response" in body or "empty_choices" in body:
