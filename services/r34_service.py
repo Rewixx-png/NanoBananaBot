@@ -1,6 +1,7 @@
 """R34 / booru art search — fast parallel public booru JSON APIs with Firecrawl fallback."""
 
 import asyncio
+from utils import http_session
 import io
 import logging
 import os
@@ -449,7 +450,7 @@ async def search_r34(
     seen: set[str] = set()
     per_source_counts: dict[str, int] = {}
 
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         # Resolve friendly tag aliases via Danbooru autocomplete (e.g. 'hutao' -> 'hu_tao_(genshin_impact)')
         resolved_tags = await _resolve_danbooru_tags(session, base_variants[0])
         # Build candidate tag list: put exact normalized tag + top resolved canonical tags

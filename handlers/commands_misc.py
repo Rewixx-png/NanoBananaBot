@@ -16,7 +16,8 @@ from aiogram.types import (
 from config import BOT2_USERNAME, FIGMA_API_BASE_URL, FULL_ACCESS_CHAT_ID
 from dual_bot import BOT1_DUAL_NAME, BOT2_DUAL_NAME, start_dual, stop_dual
 from services.upscale_service import MODE_LABELS, upscale_image
-from utils import check_membership, is_banned
+from state import TTLDict, register_ttl_store
+from utils import check_membership, is_banned, http_session
 
 from services.gemini_text import generate_text_with_gemini
 from handlers.common import _track_user, safe_send
@@ -24,7 +25,7 @@ from handlers.common import _track_user, safe_send
 logger = logging.getLogger(__name__)
 commands_misc_router = Router()
 
-_upscale_pending: dict[str, dict] = {}
+_upscale_pending: dict[str, dict] = register_ttl_store(TTLDict(ttl=1800, max_size=100))
 
 
 def _upscale_keyboard(request_id: str) -> InlineKeyboardMarkup:
@@ -233,7 +234,7 @@ async def cmd_figma(message: types.Message):
 
         png_bytes = None
         if render_url:
-            async with _aiohttp.ClientSession() as sess:
+            async with http_session() as sess:
                 async with sess.get(render_url, headers={'X-Figma-Token': FIGMA_TOKEN}) as resp:
                     if resp.status == 200:
                         data = await resp.json()

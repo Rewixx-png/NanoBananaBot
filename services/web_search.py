@@ -1,4 +1,5 @@
 import asyncio
+from utils import http_session
 import json
 import logging
 import re
@@ -276,7 +277,7 @@ async def _firecrawl_scrape_url(url: str, keys: list[str]) -> str:
     for key in (keys or []):
         headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
         try:
-            async with aiohttp.ClientSession() as session:
+            async with http_session() as session:
                 async with session.post(endpoint, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=25)) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -297,7 +298,7 @@ async def _firecrawl_scrape_url(url: str, keys: list[str]) -> str:
 
     # Fallback: Jina Reader (free, no key needed)
     try:
-        async with aiohttp.ClientSession() as session:
+        async with http_session() as session:
             async with session.get(
                 f'{JINA_READER_BASE_URL}/{url}',
                 headers={'Accept': 'text/plain', 'X-Return-Format': 'markdown', 'User-Agent': 'Mozilla/5.0'},
@@ -393,7 +394,7 @@ async def search_web_with_firecrawl(query: str, status_cb=None, raw_request: str
                 headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
                 payload = {'query': search_query[:500], 'limit': 8, 'sources': [{'type': 'web'}]}
                 try:
-                    async with aiohttp.ClientSession() as session:
+                    async with http_session() as session:
                         async with session.post(FIRECRAWL_SEARCH_URL, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                             if resp.status == 200:
                                 api_available = True

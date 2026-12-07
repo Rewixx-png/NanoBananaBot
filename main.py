@@ -115,11 +115,23 @@ for h in logging.root.handlers:
 logger = logging.getLogger(__name__)
 bot_instance = None
 dp_instance = None
+_bg_tasks: set[asyncio.Task] = set()
 
 
-def signal_handler(signum, frame):
-    logger.info(f'Получен сигнал {signum}, начинаю graceful shutdown...')
-    sys.exit(0)
+def _spawn_bg_task(coro, *, name: str = "") -> asyncio.Task:
+    task = asyncio.create_task(coro, name=name or None)
+    _bg_tasks.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        _bg_tasks.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.error("Background task %s failed: %s: %s", t.get_name(), type(exc).__name__, exc, exc_info=exc)
+
+    task.add_done_callback(_on_done)
+    return task
 
 
 async def resume_pending_generations(bot: Bot):
@@ -207,42 +219,74 @@ async def on_startup(bot: Bot):
     for key, val in usage.items():
         daily_gen_limits[key] = val
     logger.info(f'База данных инициализирована. Загружено банов: {len(banned_user_ids)}, лимитов чатов: {len(chat_custom_limits)}, VIP-пользователей: {len(vips)}, лимитов использования: {len(usage)}')
-    asyncio.create_task(resume_pending_generations(bot))
-    asyncio.create_task(refresh_models())
+    _spawn_bg_task(resume_pending_generations(bot), name="resume_pending_generations")
+    _spawn_bg_task(refresh_models(), name="refresh_models")
 
 
 async def on_shutdown():
     logger.info('Начинаю остановку бота...')
+    for t in list(_bg_tasks):
+        if not t.done():
+            t.cancel()
+    if _bg_tasks:
+        await asyncio.gather(*_bg_tasks, return_exceptions=True)
     from dual_bot import bot2
     if bot_instance:
-        await bot_instance.session.close()
+        try:
+            await bot_instance.session.close()
+        except Exception as e:
+            logger.warning(f"Error closing bot1 session: {e}")
     if bot2:
         try:
             await bot2.session.close()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Error closing bot2 session: {e}")
     try:
         from services.elevenlabs_service import close_elevenlabs
         await close_elevenlabs()
     except Exception as e:
         logger.warning(f"Error closing ElevenLabs: {e}")
+    try:
+        from utils import close_http_session
+        await close_http_session()
+    except Exception as e:
+        logger.warning(f"Error closing shared HTTP session: {e}")
     logger.info('Бот успешно остановлен')
 
 
 async def _nano_keys_sync_loop():
     from config import NANO_KEY_SYNC_INTERVAL
     from keys import init_db, sync_from_keyhunter
-    await init_db()
-    await sync_from_keyhunter()
+    try:
+        await init_db()
+    except Exception as e:
+        logger.warning(f"nano_keys init_db failed: {e}")
     while True:
+        try:
+            await sync_from_keyhunter()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"nano_keys sync failed: {type(e).__name__}: {e}")
         await asyncio.sleep(NANO_KEY_SYNC_INTERVAL)
-        await sync_from_keyhunter()
+
+
+async def _periodic_state_cleanup_loop(interval: float = 300.0):
+    from state import prune_all_state
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            pruned = prune_all_state()
+            if pruned:
+                logger.debug("Periodic state cleanup pruned %d expired entries", pruned)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Periodic state cleanup error: {e}")
 
 
 async def main():
     global bot_instance, dp_instance
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
     logger.info('Запускаю бота...')
     try:
         from dual_bot import bot2, dp2, router2, set_bot1_ref, init_bot2
@@ -307,6 +351,7 @@ async def main():
             dp_instance.start_polling(bot_instance),
             start_bridge(host=FIGMA_BRIDGE_HOST, port=FIGMA_BRIDGE_PORT),
             _nano_keys_sync_loop(),
+            _periodic_state_cleanup_loop(),
         ]
         if has_bot2:
             polling_tasks.append(dp2.start_polling(bot2))

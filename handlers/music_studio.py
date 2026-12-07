@@ -1,7 +1,6 @@
 """Suno Studio router: hub, lyrics, style boost, sounds, speech, audio studio, utilities."""
 
 import asyncio
-import json
 import logging
 import re
 import uuid
@@ -12,11 +11,8 @@ from aiogram import F, Router, types
 from aiogram.filters import BaseFilter
 from aiogram.types import BufferedInputFile, InlineKeyboardMarkup
 
-from database.suno import (
-    get_suno_personas,
-    get_suno_voices,
-    save_suno_track,
-)
+from state import TTLDict, register_ttl_store
+from database.suno import save_suno_track
 from handlers.common import safe_send
 from handlers.music_studio_ui import (
     studio_action_keyboard,
@@ -37,38 +33,27 @@ from handlers.music_ui import (
     _cut,
     _fmt_duration,
     clean_music_error_detail,
-    suno_cancel_keyboard,
     tg_icon,
     ui_button,
 )
 from services.audio_metadata import embed_audio_metadata
 from services.suno_service import (
-    add_instrumental_suno,
-    add_vocals_suno,
     boost_music_style,
-    extend_suno,
     generate_lyrics,
     generate_sounds,
     generate_speech,
     get_music_record_info,
     get_remaining_credits,
-    mashup_suno,
     recover_audio,
-    replace_section_suno,
-    upload_cover_suno,
-    upload_extend_suno,
-    upload_file_base64,
-    upload_file_stream,
-    upload_file_url,
 )
 
 logger = logging.getLogger(__name__)
 music_studio_router = Router()
 
 # sid -> session state dict
-_studio_sessions: dict[str, dict[str, Any]] = {}
+_studio_sessions: dict[str, dict[str, Any]] = register_ttl_store(TTLDict(ttl=3600, max_size=500))
 # (chat_id, user_id) -> awaiting input descriptor
-_studio_awaiting: dict[tuple[int, int], dict[str, Any]] = {}
+_studio_awaiting: dict[tuple[int, int], dict[str, Any]] = register_ttl_store(TTLDict(ttl=1800, max_size=500))
 # run_id -> {event: asyncio.Event, user_id: int}
 _studio_running: dict[str, dict[str, Any]] = {}
 
@@ -81,29 +66,11 @@ def drop_studio_user_state(uid: int) -> None:
             _studio_sessions.pop(sid, None)
 
 
-def _reply_kw(thread_id) -> dict:
-    return {'message_thread_id': thread_id} if thread_id else {}
+from handlers.tg_send import edit_or_send as _edit_or_send, reply_kwargs_for_thread as _reply_kw
 
 
 def _new_sid() -> str:
     return uuid.uuid4().hex[:10]
-
-
-async def _edit_or_send(bot, chat_id: int, msg_id: Optional[int], text: str, kb=None, thread_id=None) -> Optional[int]:
-    if msg_id:
-        try:
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=msg_id,
-                text=text, reply_markup=kb, parse_mode='HTML',
-            )
-            return msg_id
-        except Exception:
-            pass
-    sent = await safe_send(
-        bot.send_message, chat_id=chat_id, text=text,
-        reply_markup=kb, parse_mode='HTML', **_reply_kw(thread_id),
-    )
-    return sent.message_id if sent else msg_id
 
 
 def _stop_kb(run_id: str) -> InlineKeyboardMarkup:
@@ -202,76 +169,6 @@ async def _deliver_suno_tracks(
             **kw,
             **rkw,
         )
-
-
-async def _extract_and_upload_media(
-    message: types.Message,
-    *,
-    accept: tuple[str, ...] = ('audio', 'voice', 'document', 'url'),
-    use_base64_small: bool = False,
-) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """Extract media or URL from a Telegram message and upload to Suno File Upload API.
-
-    Returns ``(download_url, display_label, error)``.
-    """
-    text = (message.text or message.caption or '').strip()
-    if 'url' in accept and re.match(r'^https?://\S+$', text):
-        url = text.split()[0]
-        info, err = await upload_file_url(url, upload_path='suno/uploads')
-        if info and info.get('downloadUrl'):
-            return info['downloadUrl'], info.get('fileName') or url.rsplit('/', 1)[-1][:40], None
-        # Fall back to direct URL if remote host blocked re-upload
-        return url, url.rsplit('/', 1)[-1][:40] or 'URL', None
-
-    file_id = None
-    filename = 'file.bin'
-    mime = None
-    file_size = 0
-
-    if 'audio' in accept and message.audio:
-        file_id = message.audio.file_id
-        filename = message.audio.file_name or 'audio.mp3'
-        mime = message.audio.mime_type or 'audio/mpeg'
-        file_size = message.audio.file_size or 0
-    elif 'voice' in accept and message.voice:
-        file_id = message.voice.file_id
-        filename = 'voice.ogg'
-        mime = message.voice.mime_type or 'audio/ogg'
-        file_size = message.voice.file_size or 0
-    elif 'video' in accept and message.video:
-        file_id = message.video.file_id
-        filename = message.video.file_name or 'video.mp4'
-        mime = message.video.mime_type or 'video/mp4'
-        file_size = message.video.file_size or 0
-    elif 'photo' in accept and message.photo:
-        ph = message.photo[-1]
-        file_id = ph.file_id
-        filename = 'image.jpg'
-        mime = 'image/jpeg'
-        file_size = ph.file_size or 0
-    elif 'document' in accept and message.document:
-        file_id = message.document.file_id
-        filename = message.document.file_name or 'file.bin'
-        mime = message.document.mime_type or 'application/octet-stream'
-        file_size = message.document.file_size or 0
-
-    if not file_id:
-        return None, None, 'Пришли подходящий файл или прямую HTTP(S)-ссылку.'
-
-    try:
-        file_info = await message.bot.get_file(file_id)
-        downloaded = await message.bot.download_file(file_info.file_path)
-        raw = downloaded.read()
-    except Exception as e:
-        return None, None, f'Не удалось скачать файл из Telegram: {type(e).__name__}: {e}'
-
-    if use_base64_small and len(raw) <= 1_500_000:
-        info, err = await upload_file_base64(raw, filename, upload_path='suno/uploads', mime_type=mime)
-    else:
-        info, err = await upload_file_stream(raw, filename, upload_path='suno/uploads')
-    if err or not info:
-        return None, None, err or 'Не удалось загрузить файл на сервер Suno.'
-    return info['downloadUrl'], filename, None
 
 
 # ── Active-input filter so uploads/text route cleanly before chat_router ──
@@ -596,195 +493,6 @@ async def ss_speech_cb(callback: types.CallbackQuery):
             )
 
 
-# ── Audio Studio Actions (Cover/Extend/AddInst/AddVoc/Mashup/Replace) ────
-
-def create_action_session(
-    kind: str,
-    user_id: int,
-    chat_id: int,
-    msg_id: int,
-    thread_id=None,
-    **extra,
-) -> tuple[str, dict]:
-    sid = _new_sid()
-    sess = {
-        'kind': kind, 'user_id': user_id, 'chat_id': chat_id, 'msg_id': msg_id,
-        'thread_id': thread_id, 'model': 'V6', 'instrumental': False,
-        'style': '', 'lyrics': '', 'title': '', 'neg': '',
-        'upload_url': '', 'urls': [], 'source_label': '',
-        'task_id': '', 'audio_id': '', 'track_db_id': None,
-        'continue_at': None, 'infill_start': None, 'infill_end': None,
-        'prompt': '', 'full_lyrics': '', 'persona_id': '', 'persona_model': 'style_persona', 'persona_label': '',
-        **extra,
-    }
-    _studio_sessions[sid] = sess
-    return sid, sess
-
-
-@music_studio_router.callback_query(F.data.startswith("ss:act:"))
-async def ss_audio_action_open(callback: types.CallbackQuery):
-    kind = callback.data.split(':', 2)[2]
-    await callback.answer()
-    thread_id = callback.message.message_thread_id if callback.message.chat.is_forum else None
-    sid, sess = create_action_session(kind, callback.from_user.id, callback.message.chat.id, callback.message.message_id, thread_id)
-    await _edit_or_send(callback.bot, sess['chat_id'], sess['msg_id'], studio_action_text(sid, sess), studio_action_keyboard(sid, sess))
-
-
-@music_studio_router.callback_query(F.data.startswith("ssa:"))
-async def ss_action_cb(callback: types.CallbackQuery):
-    parts = callback.data.split(':', 4)
-    action, sid = parts[1], parts[2]
-    sess = _studio_sessions.get(sid)
-    if not sess or sess.get('user_id') != callback.from_user.id:
-        await callback.answer("Сессия устарела.", show_alert=True)
-        return
-
-    if action == 'set' and len(parts) == 5:
-        field, val = parts[3], parts[4]
-        if field == 'instrumental':
-            sess[field] = val == '1'
-        else:
-            sess[field] = val
-        await callback.answer()
-        await _edit_or_send(callback.bot, sess['chat_id'], sess['msg_id'], studio_action_text(sid, sess), studio_action_keyboard(sid, sess))
-        return
-
-    if action == 'back':
-        _studio_awaiting.pop((sess['chat_id'], sess['user_id']), None)
-        await callback.answer()
-        await _edit_or_send(callback.bot, sess['chat_id'], sess['msg_id'], studio_action_text(sid, sess), studio_action_keyboard(sid, sess))
-        return
-
-    if action == 'persona':
-        await callback.answer()
-        personas = await get_suno_personas(sess['user_id'])
-        voices = await get_suno_voices(sess['user_id'])
-        rows = []
-        if sess.get('persona_id'):
-            rows.append([ui_button("Убрать персону/голос", callback_data=f"ssa:setp:{sid}:clear", style="danger")])
-        for v in voices[:6]:
-            rows.append([ui_button(f"Голос · {_cut(v['name'], 26)}", callback_data=f"ssa:setp:{sid}:v:{v['id']}")])
-        for p in personas[:6]:
-            rows.append([ui_button(f"Персона · {_cut(p['name'], 26)}", callback_data=f"ssa:setp:{sid}:p:{p['id']}")])
-        rows.append([ui_button("← Назад", callback_data=f"ssa:back:{sid}")])
-        msg = "Выбери персону стиля или обученный голос:" if (personas or voices) else "У тебя пока нет сохранённых персон и голосов. Создай их в разделе «Голоса и персоны»."
-        await _edit_or_send(callback.bot, sess['chat_id'], sess['msg_id'], msg, InlineKeyboardMarkup(inline_keyboard=rows))
-        return
-
-    if action == 'setp':
-        sub = callback.data.split(':', 5)
-        if sub[3] == 'clear':
-            sess['persona_id'] = ''
-            sess['persona_label'] = ''
-        elif sub[3] == 'v':
-            voices = await get_suno_voices(sess['user_id'])
-            v = next((x for x in voices if str(x['id']) == sub[4]), None)
-            if v:
-                sess['persona_id'] = v['voice_id']
-                sess['persona_model'] = 'voice_persona'
-                sess['persona_label'] = f"Голос: {v['name']}"
-        elif sub[3] == 'p':
-            personas = await get_suno_personas(sess['user_id'])
-            p = next((x for x in personas if str(x['id']) == sub[4]), None)
-            if p:
-                sess['persona_id'] = p['persona_id']
-                sess['persona_model'] = 'style_persona'
-                sess['persona_label'] = f"Персона: {p['name']}"
-        await callback.answer()
-        await _edit_or_send(callback.bot, sess['chat_id'], sess['msg_id'], studio_action_text(sid, sess), studio_action_keyboard(sid, sess))
-        return
-
-    if action == 'inp' and len(parts) == 4:
-        field = parts[3]
-        await callback.answer()
-        _studio_awaiting[(sess['chat_id'], sess['user_id'])] = {
-            'mode': 'action_field', 'sid': sid, 'field': field,
-            'msg_id': sess['msg_id'], 'thread_id': sess.get('thread_id'),
-        }
-        hints = {
-            'upload': "Пришли аудиофайл, голосовое, документ (.mp3/.wav/.ogg) или прямую HTTP(S)-ссылку.",
-            'style': "Пришли стиль / теги (до 1000 символов).",
-            'lyrics': "Пришли текст песни (до 5000 символов).",
-            'title': "Пришли название трека (до 80 символов).",
-            'neg': "Пришли стили/инструменты, которые нужно исключить.",
-            'continue_at': "Пришли секунду старта продления (например <code>95</code> или <code>1:35</code>).",
-            'infill_range': "Пришли интервал замены в секундах (минимум 10 сек), например: <code>15 35</code> или <code>0:15-0:35</code>.",
-            'prompt': "Пришли новый текст только для заменяемого фрагмента.",
-            'full_lyrics': "Пришли полный текст всей песни с учётом замены.",
-        }
-        kb = InlineKeyboardMarkup(inline_keyboard=[[ui_button("← Назад", callback_data=f"ssa:back:{sid}")]])
-        await _edit_or_send(callback.bot, sess['chat_id'], sess['msg_id'], hints.get(field, 'Пришли значение:'), kb)
-        return
-
-    if action == 'run':
-        kind = sess['kind']
-        # Validate required source
-        if kind == 'mashup' and len(sess.get('urls') or []) < 2:
-            await callback.answer("Нужно загрузить 2 аудиофайла.", show_alert=True)
-            return
-        if kind in ('uextend', 'addinst', 'addvoc') and not sess.get('upload_url'):
-            await callback.answer("Сначала загрузи аудио или ссылку.", show_alert=True)
-            return
-        if kind in ('ucover', 'replace') and not (sess.get('upload_url') or (sess.get('task_id') and sess.get('audio_id'))):
-            await callback.answer("Нужен исходный трек или загруженный файл.", show_alert=True)
-            return
-        if kind == 'replace':
-            if sess.get('infill_start') is None or sess.get('infill_end') is None:
-                await callback.answer("Задай интервал замены (минимум 10 сек).", show_alert=True)
-                return
-            if not (sess.get('prompt') or '').strip():
-                await callback.answer("Задай текст заменяемого фрагмента.", show_alert=True)
-                return
-
-        await callback.answer()
-        cfg = {
-            'instrumental': '1' if sess.get('instrumental') else '0',
-            'style': sess.get('style', ''),
-            'lyrics': sess.get('lyrics', ''),
-            'title': sess.get('title', ''),
-            'neg': sess.get('neg', ''),
-            'continue_at': sess.get('continue_at'),
-            'persona_id': sess.get('persona_id', ''),
-            'persona_model': sess.get('persona_model', 'style_persona'),
-        }
-
-        def _factory(cb, ev):
-            if kind == 'extend':
-                return extend_suno(sess['audio_id'], task_id=sess.get('task_id', ''), model_key=sess['model'], cfg=cfg, status_cb=cb, cancel_event=ev)
-            if kind == 'ucover':
-                return upload_cover_suno(upload_url=sess.get('upload_url', ''), task_id=sess.get('task_id', ''), audio_id=sess.get('audio_id', ''), model_key=sess['model'], cfg=cfg, status_cb=cb, cancel_event=ev)
-            if kind == 'uextend':
-                return upload_extend_suno(sess['upload_url'], model_key=sess['model'], cfg=cfg, status_cb=cb, cancel_event=ev)
-            if kind == 'addinst':
-                return add_instrumental_suno(sess['upload_url'], sess.get('title') or 'Instrumental', sess.get('style') or 'pop, clean mix', sess.get('neg') or 'noise', model_key=sess['model'], cfg=cfg, status_cb=cb, cancel_event=ev)
-            if kind == 'addvoc':
-                return add_vocals_suno(sess['upload_url'], sess.get('title') or 'Vocal Mix', sess.get('style') or 'pop, expressive vocal', sess.get('neg') or 'noise', lyrics=sess.get('lyrics', ''), model_key=sess['model'], cfg=cfg, status_cb=cb, cancel_event=ev)
-            if kind == 'mashup':
-                return mashup_suno(sess['urls'], model_key=sess['model'], cfg=cfg, status_cb=cb, cancel_event=ev)
-            return replace_section_suno(
-                infill_start_s=sess['infill_start'], infill_end_s=sess['infill_end'],
-                prompt=sess.get('prompt', ''), full_lyrics=sess.get('full_lyrics') or sess.get('prompt', ''),
-                tags=sess.get('style') or 'pop', title=sess.get('title') or 'Edited',
-                task_id=sess.get('task_id', ''), audio_id=sess.get('audio_id', ''),
-                upload_url=sess.get('upload_url', ''), model_key=sess['model'],
-                cfg=cfg, status_cb=cb, cancel_event=ev,
-            )
-
-        tracks, err, cancelled, mid = await _run_with_progress(
-            callback.bot, sess['chat_id'], sess['msg_id'], sess['user_id'],
-            f"Suno · {kind}", _factory, sess.get('thread_id'),
-        )
-        if tracks:
-            try:
-                await callback.bot.delete_message(sess['chat_id'], mid)
-            except Exception:
-                pass
-            await _deliver_suno_tracks(
-                callback.bot, sess['chat_id'], sess['user_id'], tracks,
-                label=f"Suno {sess['model']}", model=sess['model'], thread_id=sess.get('thread_id'),
-            )
-
-
 # ── Utilities: Credits, Task Status, Recovery, File Upload ───────────────
 
 @music_studio_router.callback_query(F.data == "ss:utils")
@@ -834,22 +542,200 @@ async def ssu_prompt_input(callback: types.CallbackQuery):
     await _edit_or_send(callback.bot, chat_id, callback.message.message_id, prompts[mode], kb)
 
 
-def _parse_seconds(raw: str) -> Optional[float]:
-    s = (raw or '').strip().replace(',', '.')
-    if ':' in s:
-        parts = s.split(':')
-        if len(parts) == 2:
-            try:
-                return int(parts[0]) * 60 + float(parts[1])
-            except ValueError:
-                return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
 # ── Unified Message Input Handler (registered on music_studio_router) ────
+
+async def _handle_input_lyrics(message: types.Message, wait: dict, text: str) -> None:
+    msg_id, thread_id = wait.get('msg_id'), wait.get('thread_id')
+    if not text:
+        await _edit_or_send(message.bot, message.chat.id, msg_id, "Нужен текстовый промпт.", studio_hub_keyboard(), thread_id)
+        return
+    variants, _, _, mid = await _run_with_progress(
+        message.bot, message.chat.id, msg_id, message.from_user.id,
+        'Текст песни', lambda cb, ev: generate_lyrics(text, status_cb=cb, cancel_event=ev), thread_id,
+    )
+    if not variants:
+        return
+    first = variants[0]
+    sid = _new_sid()
+    _studio_sessions[sid] = {'user_id': message.from_user.id, 'title': first['title'], 'lyrics': first['text']}
+    body = [f"{tg_icon('pencil', '✎')} <b>{escape(first['title'])}</b>", f"<blockquote expandable>{escape(first['text'][:3200])}</blockquote>"]
+    if len(variants) > 1:
+        body.append(f"\n<i>Вариант 2 · {escape(variants[1]['title'])}</i>")
+        body.append(f"<blockquote expandable>{escape(variants[1]['text'][:600])}</blockquote>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ui_button("Использовать в песне", callback_data=f"ss:uselyr:{sid}", style="success", icon="play")],
+        [ui_button("Ещё текст", callback_data="ss:lyrics"), ui_button("← Студия", callback_data="ss:hub")],
+    ])
+    await _edit_or_send(message.bot, message.chat.id, mid, "\n".join(body), kb, thread_id)
+
+
+async def _handle_input_boost(message: types.Message, wait: dict, text: str) -> None:
+    msg_id, thread_id = wait.get('msg_id'), wait.get('thread_id')
+    if not text:
+        return
+    await _edit_or_send(message.bot, message.chat.id, msg_id, _progress_html('Буст стиля', 'Улучшаю описание…'), None, thread_id)
+    data, err = await boost_music_style(text)
+    if err or not data:
+        await _edit_or_send(message.bot, message.chat.id, msg_id, f"<b>Ошибка:</b> {escape(err or 'не удалось')}", studio_hub_keyboard(), thread_id)
+        return
+    result_style = str(data.get('result') or '').strip()
+    rem = data.get('creditsRemaining')
+    rem_line = f"\n<i>Остаток кредитов: {rem}</i>" if rem is not None else ""
+    kb_rows = []
+    if result_style:
+        kb_rows.append([ui_button("Скопировать стиль", copy_text=result_style[:256])])
+    kb_rows.append([ui_button("Ещё раз", callback_data="ss:boost"), ui_button("← Студия", callback_data="ss:hub")])
+    await _edit_or_send(
+        message.bot, message.chat.id, msg_id,
+        f"{tg_icon('sparkle', '✦')} <b>Усиленный стиль</b>\n<blockquote>{escape(result_style or 'Пустой ответ')}</blockquote>{rem_line}",
+        InlineKeyboardMarkup(inline_keyboard=kb_rows), thread_id,
+    )
+
+
+async def _handle_input_sounds_field(message: types.Message, wait: dict, text: str) -> None:
+    sess = _studio_sessions.get(wait['sid'])
+    if not sess:
+        return
+    field = wait['field']
+    if field == 'prompt':
+        sess['prompt'] = text[:500]
+    elif field == 'sound_tempo':
+        try:
+            v = int(text)
+            sess['sound_tempo'] = v if 1 <= v <= 300 else None
+        except ValueError:
+            sess['sound_tempo'] = None
+    await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], studio_sounds_text(wait['sid'], sess), studio_sounds_keyboard(wait['sid'], sess), wait.get('thread_id'))
+
+
+async def _handle_input_speech_field(message: types.Message, wait: dict, text: str) -> None:
+    sess = _studio_sessions.get(wait['sid'])
+    if not sess:
+        return
+    field = wait['field']
+    limits = {'prompt': 3000, 'script': 5000, 'tone': 1000}
+    sess[field] = text[:limits.get(field, 1000)]
+    await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], studio_speech_text(wait['sid'], sess), studio_speech_keyboard(wait['sid'], sess), wait.get('thread_id'))
+
+
+async def _handle_input_action_field(message: types.Message, wait: dict, text: str) -> None:
+    sess = _studio_sessions.get(wait['sid'])
+    if not sess:
+        return
+    thread_id = wait.get('thread_id')
+    field = wait['field']
+    if field == 'upload':
+        await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], _progress_html('Загрузка файла', 'Отправляю на хостинг Suno…'), None, thread_id)
+        url, lbl, err = await _extract_and_upload_media(message, accept=('audio', 'voice', 'document', 'url'))
+        if err or not url:
+            _studio_awaiting[(message.chat.id, message.from_user.id)] = wait
+            await _edit_or_send(
+                message.bot, sess['chat_id'], sess['msg_id'],
+                f"<b>Ошибка:</b> {escape(err or 'не удалось загрузить')}\nПопробуй ещё раз.",
+                InlineKeyboardMarkup(inline_keyboard=[[ui_button("← Назад", callback_data=f"ssa:back:{wait['sid']}")]]),
+                thread_id,
+            )
+            return
+        if sess['kind'] == 'mashup':
+            urls = sess.setdefault('urls', [])
+            if len(urls) >= 2:
+                urls.pop(0)
+            urls.append(url)
+            sess['source_label'] = ', '.join([lbl or 'audio'] if not sess.get('source_label') else [sess['source_label'], lbl or 'audio'][-2:])
+        else:
+            sess['upload_url'] = url
+            sess['source_label'] = lbl or 'audio'
+    elif field == 'continue_at':
+        sec = _parse_seconds(text)
+        sess['continue_at'] = sec if sec and sec > 0 else None
+    elif field == 'infill_range':
+        tokens = re.findall(r'\d+(?::\d+)?(?:\.\d+)?', text)
+        if len(tokens) >= 2:
+            s0, s1 = _parse_seconds(tokens[0]), _parse_seconds(tokens[1])
+            if s0 is not None and s1 is not None and s1 - s0 >= 10:
+                sess['infill_start'], sess['infill_end'] = s0, s1
+    else:
+        sess[field] = text
+    await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], studio_action_text(wait['sid'], sess), studio_action_keyboard(wait['sid'], sess), thread_id)
+
+
+async def _handle_input_util_status(message: types.Message, wait: dict, text: str) -> None:
+    msg_id, thread_id = wait.get('msg_id'), wait.get('thread_id')
+    data, err = await get_music_record_info(text)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[ui_button("← Утилиты", callback_data="ss:utils")]])
+    if err or not data:
+        await _edit_or_send(message.bot, message.chat.id, msg_id, f"<b>Ошибка:</b> {escape(err or 'не найдено')}", kb, thread_id)
+        return
+    status = data.get('status') or 'UNKNOWN'
+    tracks = (data.get('response') or {}).get('sunoData') or []
+    lines = [
+        f"{tg_icon('search', '🔍')} <b>Задача</b> <code>{escape(text[:24])}</code>",
+        f"Статус: <code>{escape(str(status))}</code> · Треков: <code>{len(tracks)}</code>",
+    ]
+    for i, t in enumerate(tracks[:4], 1):
+        lines.append(f"{i}. <b>{escape(str(t.get('title') or 'Suno'))}</b> · id <code>{escape(str(t.get('id') or '')[:14])}</code>")
+    await _edit_or_send(message.bot, message.chat.id, msg_id, "\n".join(lines), kb, thread_id)
+
+
+async def _handle_input_util_recover(message: types.Message, wait: dict, text: str) -> None:
+    msg_id, thread_id = wait.get('msg_id'), wait.get('thread_id')
+    res, _, _, mid = await _run_with_progress(
+        message.bot, message.chat.id, msg_id, message.from_user.id,
+        'Восстановление ссылок', lambda cb, ev: recover_audio(text, status_cb=cb, cancel_event=ev), thread_id,
+    )
+    if not res:
+        return
+    ok = [t for t in res if t.get('audio')]
+    if ok:
+        try:
+            await message.bot.delete_message(message.chat.id, mid)
+        except Exception:
+            pass
+        for idx, item in enumerate(ok, 1):
+            await safe_send(
+                message.bot.send_audio, chat_id=message.chat.id,
+                audio=BufferedInputFile(item['audio'], filename=f"recovered_{idx}.mp3"),
+                caption=f"Восстановленный трек <code>{escape(item['id'][:14])}</code>",
+                parse_mode='HTML', **_reply_kw(thread_id),
+            )
+    else:
+        errs = "; ".join(f"{t.get('id', '')[:8]}: {t.get('error', 'failed')}" for t in res)
+        await _edit_or_send(message.bot, message.chat.id, mid, f"<b>Не удалось восстановить:</b> <code>{escape(_cut(errs, 260))}</code>", studio_utils_keyboard(), thread_id)
+
+
+async def _handle_input_util_upload(message: types.Message, wait: dict, text: str) -> None:
+    msg_id, thread_id = wait.get('msg_id'), wait.get('thread_id')
+    await _edit_or_send(message.bot, message.chat.id, msg_id, _progress_html('Загрузка файла', 'Загружаю на сервер Suno…'), None, thread_id)
+    url, lbl, err = await _extract_and_upload_media(
+        message, accept=('audio', 'voice', 'video', 'photo', 'document', 'url'), use_base64_small=True,
+    )
+    if err or not url:
+        await _edit_or_send(message.bot, message.chat.id, msg_id, f"<b>Ошибка:</b> {escape(err or 'не удалось')}", studio_utils_keyboard(), thread_id)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [ui_button("Скопировать URL", copy_text=url[:256])],
+        [ui_button("← Утилиты", callback_data="ss:utils")],
+    ])
+    await _edit_or_send(
+        message.bot, message.chat.id, msg_id,
+        f"{tg_icon('attachment', '📎')} <b>Файл загружен</b> (хранится 3 дня)\n"
+        f"Имя: <code>{escape(lbl or 'file')}</code>\n"
+        f"<code>{escape(url)}</code>",
+        kb, thread_id,
+    )
+
+
+_STUDIO_INPUT_DISPATCH = {
+    'lyrics': _handle_input_lyrics,
+    'boost': _handle_input_boost,
+    'sounds_field': _handle_input_sounds_field,
+    'speech_field': _handle_input_speech_field,
+    'action_field': _handle_input_action_field,
+    'util_status': _handle_input_util_status,
+    'util_recover': _handle_input_util_recover,
+    'util_upload': _handle_input_util_upload,
+}
+
 
 @music_studio_router.message(StudioAwaitingFilter())
 async def handle_studio_input_message(message: types.Message):
@@ -857,12 +743,8 @@ async def handle_studio_input_message(message: types.Message):
     wait = _studio_awaiting.pop(key, None)
     if not wait:
         return
-    mode = wait.get('mode')
-    msg_id = wait.get('msg_id')
-    thread_id = wait.get('thread_id')
     text = (message.text or '').strip()
 
-    # Let secondary module handle track/stem/voice/ref inputs
     from handlers.music_studio_tracks import handle_studio_extra_input
     if await handle_studio_extra_input(message, wait):
         return
@@ -872,180 +754,18 @@ async def handle_studio_input_message(message: types.Message):
     except Exception:
         pass
 
-    if mode == 'lyrics':
-        if not text:
-            await _edit_or_send(message.bot, message.chat.id, msg_id, "Нужен текстовый промпт.", studio_hub_keyboard(), thread_id)
-            return
-        variants, err, cancelled, mid = await _run_with_progress(
-            message.bot, message.chat.id, msg_id, message.from_user.id,
-            'Текст песни', lambda cb, ev: generate_lyrics(text, status_cb=cb, cancel_event=ev), thread_id,
-        )
-        if not variants:
-            return
-        first = variants[0]
-        sid = _new_sid()
-        _studio_sessions[sid] = {'user_id': message.from_user.id, 'title': first['title'], 'lyrics': first['text']}
-        body = [f"{tg_icon('pencil', '✎')} <b>{escape(first['title'])}</b>", f"<blockquote expandable>{escape(first['text'][:3200])}</blockquote>"]
-        if len(variants) > 1:
-            body.append(f"\n<i>Вариант 2 · {escape(variants[1]['title'])}</i>")
-            body.append(f"<blockquote expandable>{escape(variants[1]['text'][:600])}</blockquote>")
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [ui_button("Использовать в песне", callback_data=f"ss:uselyr:{sid}", style="success", icon="play")],
-            [ui_button("Ещё текст", callback_data="ss:lyrics"), ui_button("← Студия", callback_data="ss:hub")],
-        ])
-        await _edit_or_send(message.bot, message.chat.id, mid, "\n".join(body), kb, thread_id)
-        return
-
-    if mode == 'boost':
-        if not text:
-            return
-        await _edit_or_send(message.bot, message.chat.id, msg_id, _progress_html('Буст стиля', 'Улучшаю описание…'), None, thread_id)
-        data, err = await boost_music_style(text)
-        if err or not data:
-            await _edit_or_send(message.bot, message.chat.id, msg_id, f"<b>Ошибка:</b> {escape(err or 'не удалось')}", studio_hub_keyboard(), thread_id)
-            return
-        result_style = str(data.get('result') or '').strip()
-        rem = data.get('creditsRemaining')
-        rem_line = f"\n<i>Остаток кредитов: {rem}</i>" if rem is not None else ""
-        kb_rows = []
-        if result_style:
-            kb_rows.append([ui_button("Скопировать стиль", copy_text=result_style[:256])])
-        kb_rows.append([ui_button("Ещё раз", callback_data="ss:boost"), ui_button("← Студия", callback_data="ss:hub")])
-        await _edit_or_send(
-            message.bot, message.chat.id, msg_id,
-            f"{tg_icon('sparkle', '✦')} <b>Усиленный стиль</b>\n<blockquote>{escape(result_style or 'Пустой ответ')}</blockquote>{rem_line}",
-            InlineKeyboardMarkup(inline_keyboard=kb_rows), thread_id,
-        )
-        return
-
-    if mode == 'sounds_field':
-        sess = _studio_sessions.get(wait['sid'])
-        if not sess:
-            return
-        field = wait['field']
-        if field == 'prompt':
-            sess['prompt'] = text[:500]
-        elif field == 'sound_tempo':
-            try:
-                v = int(text)
-                sess['sound_tempo'] = v if 1 <= v <= 300 else None
-            except ValueError:
-                sess['sound_tempo'] = None
-        await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], studio_sounds_text(wait['sid'], sess), studio_sounds_keyboard(wait['sid'], sess), thread_id)
-        return
-
-    if mode == 'speech_field':
-        sess = _studio_sessions.get(wait['sid'])
-        if not sess:
-            return
-        field = wait['field']
-        limits = {'prompt': 3000, 'script': 5000, 'tone': 1000}
-        sess[field] = text[:limits.get(field, 1000)]
-        await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], studio_speech_text(wait['sid'], sess), studio_speech_keyboard(wait['sid'], sess), thread_id)
-        return
-
-    if mode == 'action_field':
-        sess = _studio_sessions.get(wait['sid'])
-        if not sess:
-            return
-        field = wait['field']
-        if field == 'upload':
-            await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], _progress_html('Загрузка файла', 'Отправляю на хостинг Suno…'), None, thread_id)
-            url, lbl, err = await _extract_and_upload_media(message, accept=('audio', 'voice', 'document', 'url'))
-            if err or not url:
-                _studio_awaiting[key] = wait
-                await _edit_or_send(
-                    message.bot, sess['chat_id'], sess['msg_id'],
-                    f"<b>Ошибка:</b> {escape(err or 'не удалось загрузить')}\nПопробуй ещё раз.",
-                    InlineKeyboardMarkup(inline_keyboard=[[ui_button("← Назад", callback_data=f"ssa:back:{wait['sid']}")]]),
-                    thread_id,
-                )
-                return
-            if sess['kind'] == 'mashup':
-                urls = sess.setdefault('urls', [])
-                if len(urls) >= 2:
-                    urls.pop(0)
-                urls.append(url)
-                sess['source_label'] = ', '.join([lbl or 'audio'] if not sess.get('source_label') else [sess['source_label'], lbl or 'audio'][-2:])
-            else:
-                sess['upload_url'] = url
-                sess['source_label'] = lbl or 'audio'
-        elif field == 'continue_at':
-            sec = _parse_seconds(text)
-            sess['continue_at'] = sec if sec and sec > 0 else None
-        elif field == 'infill_range':
-            tokens = re.findall(r'\d+(?::\d+)?(?:\.\d+)?', text)
-            if len(tokens) >= 2:
-                s0, s1 = _parse_seconds(tokens[0]), _parse_seconds(tokens[1])
-                if s0 is not None and s1 is not None and s1 - s0 >= 10:
-                    sess['infill_start'], sess['infill_end'] = s0, s1
-        else:
-            sess[field] = text
-        await _edit_or_send(message.bot, sess['chat_id'], sess['msg_id'], studio_action_text(wait['sid'], sess), studio_action_keyboard(wait['sid'], sess), thread_id)
-        return
-
-    if mode == 'util_status':
-        data, err = await get_music_record_info(text)
-        kb = InlineKeyboardMarkup(inline_keyboard=[[ui_button("← Утилиты", callback_data="ss:utils")]])
-        if err or not data:
-            await _edit_or_send(message.bot, message.chat.id, msg_id, f"<b>Ошибка:</b> {escape(err or 'не найдено')}", kb, thread_id)
-            return
-        status = data.get('status') or 'UNKNOWN'
-        tracks = (data.get('response') or {}).get('sunoData') or []
-        lines = [
-            f"{tg_icon('search', '🔍')} <b>Задача</b> <code>{escape(text[:24])}</code>",
-            f"Статус: <code>{escape(str(status))}</code> · Треков: <code>{len(tracks)}</code>",
-        ]
-        for i, t in enumerate(tracks[:4], 1):
-            lines.append(f"{i}. <b>{escape(str(t.get('title') or 'Suno'))}</b> · id <code>{escape(str(t.get('id') or '')[:14])}</code>")
-        await _edit_or_send(message.bot, message.chat.id, msg_id, "\n".join(lines), kb, thread_id)
-        return
-
-    if mode == 'util_recover':
-        res, err, cancelled, mid = await _run_with_progress(
-            message.bot, message.chat.id, msg_id, message.from_user.id,
-            'Восстановление ссылок', lambda cb, ev: recover_audio(text, status_cb=cb, cancel_event=ev), thread_id,
-        )
-        if not res:
-            return
-        ok = [t for t in res if t.get('audio')]
-        if ok:
-            try:
-                await message.bot.delete_message(message.chat.id, mid)
-            except Exception:
-                pass
-            for idx, item in enumerate(ok, 1):
-                await safe_send(
-                    message.bot.send_audio, chat_id=message.chat.id,
-                    audio=BufferedInputFile(item['audio'], filename=f"recovered_{idx}.mp3"),
-                    caption=f"Восстановленный трек <code>{escape(item['id'][:14])}</code>",
-                    parse_mode='HTML', **_reply_kw(thread_id),
-                )
-        else:
-            errs = "; ".join(f"{t.get('id', '')[:8]}: {t.get('error', 'failed')}" for t in res)
-            await _edit_or_send(message.bot, message.chat.id, mid, f"<b>Не удалось восстановить:</b> <code>{escape(_cut(errs, 260))}</code>", studio_utils_keyboard(), thread_id)
-        return
-
-    if mode == 'util_upload':
-        await _edit_or_send(message.bot, message.chat.id, msg_id, _progress_html('Загрузка файла', 'Загружаю на сервер Suno…'), None, thread_id)
-        url, lbl, err = await _extract_and_upload_media(
-            message, accept=('audio', 'voice', 'video', 'photo', 'document', 'url'), use_base64_small=True,
-        )
-        if err or not url:
-            await _edit_or_send(message.bot, message.chat.id, msg_id, f"<b>Ошибка:</b> {escape(err or 'не удалось')}", studio_utils_keyboard(), thread_id)
-            return
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [ui_button("Скопировать URL", copy_text=url[:256])],
-            [ui_button("← Утилиты", callback_data="ss:utils")],
-        ])
-        await _edit_or_send(
-            message.bot, message.chat.id, msg_id,
-            f"{tg_icon('attachment', '📎')} <b>Файл загружен</b> (хранится 3 дня)\n"
-            f"Имя: <code>{escape(lbl or 'file')}</code>\n"
-            f"<code>{escape(url)}</code>",
-            kb, thread_id,
-        )
+    handler = _STUDIO_INPUT_DISPATCH.get(wait.get('mode'))
+    if handler:
+        await handler(message, wait, text)
 
 
-# Register track actions, stems/MIDI, voices/personas handlers onto music_studio_router
+# Register audio actions, track actions/stems/MIDI, and voices/personas onto music_studio_router
+from handlers.music_studio_audio import (  # noqa: E402, F401
+    _extract_and_upload_media,
+    _parse_seconds,
+    create_action_session,
+    ss_action_cb,
+    ss_audio_action_open,
+)
 import handlers.music_studio_tracks  # noqa: E402, F401
+import handlers.music_studio_voices  # noqa: E402, F401

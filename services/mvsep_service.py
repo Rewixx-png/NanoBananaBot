@@ -5,6 +5,7 @@ sep_type=40: BS Roformer (vocals, instrumental) — SDR 11.89
 """
 
 import asyncio
+from utils import http_session
 import logging
 from typing import Optional
 
@@ -21,7 +22,7 @@ async def mvsep_separate(audio_bytes: bytes, sep_type: int = 40) -> tuple[Option
     or (None, error_message) on failure."""
     if not MVSEP_API_TOKEN:
         return None, "MVSEP_API_TOKEN не задан в окружении. Добавьте его в .env."
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         # Step 1: Create separation
         data = aiohttp.FormData()
         data.add_field("api_token", MVSEP_API_TOKEN)
@@ -94,7 +95,7 @@ async def mvsep_separate(audio_bytes: bytes, sep_type: int = 40) -> tuple[Option
 
 async def mvsep_download(url: str) -> Optional[bytes]:
     """Download a file from MVSEP result URL."""
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
             if resp.status == 200:
                 return await resp.read()

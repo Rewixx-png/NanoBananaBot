@@ -11,17 +11,14 @@ from shared_types import gemini_post
 
 logger = logging.getLogger(__name__)
 
-# Model IDs (via the Gemini generateContent API)
-LYRIA_35   = "lyria-3.5"                 # Newest music model
-LYRIA_CLIP = "lyria-3-clip-preview"      # 30s clips, MP3
-LYRIA_PRO  = "lyria-3-pro-preview"       # Full songs, MP3
-_BLOCK_CHECK_MODEL = LYRIA_CLIP
+from settings import settings as _settings
 
-MUSIC_MODELS = {
-    "lyria-35":    {"id": LYRIA_35,   "label": "Lyria 3.5",      "desc": "Полноценные треки"},
-    "lyria-pro":   {"id": LYRIA_PRO,  "label": "Lyria 3 Pro",    "desc": "Песни до 2 мин"},
-    "lyria-clip":  {"id": LYRIA_CLIP, "label": "Lyria 3 Clip",   "desc": "Быстрые клипы по 30 секунд"},
-}
+# Model IDs (via the Gemini generateContent API)
+MUSIC_MODELS = {k: dict(v) for k, v in _settings.music.lyria_models.items()}
+LYRIA_35 = MUSIC_MODELS["lyria-35"]["id"]
+LYRIA_CLIP = MUSIC_MODELS["lyria-clip"]["id"]
+LYRIA_PRO = MUSIC_MODELS["lyria-pro"]["id"]
+_BLOCK_CHECK_MODEL = LYRIA_CLIP
 
 MUSIC_MODEL_LIST = list(MUSIC_MODELS.keys())
 
@@ -29,7 +26,7 @@ MUSIC_MODEL_LIST = list(MUSIC_MODELS.keys())
 # rejects responseMimeType, audioConfig and negativePrompt. Everything else
 # has to be expressed in the prompt text, which is what build_lyria_prompt
 # assembles from the settings screen.
-_LYRIA_TEMPERATURES = {'safe': 0.6, 'normal': 1.0, 'bold': 1.4, 'wild': 2.0}
+_LYRIA_TEMPERATURES = dict(_settings.music.lyria_presets["temperatures"])
 
 
 def build_lyria_prompt(idea: str, cfg: Optional[dict] = None) -> str:

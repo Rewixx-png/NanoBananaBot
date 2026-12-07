@@ -6,6 +6,7 @@ Suno Voice live in ``services.suno_extra`` and are re-exported at the bottom.
 """
 
 import asyncio
+from utils import http_session
 import base64
 import logging
 from typing import Any, Optional, Tuple
@@ -25,24 +26,17 @@ _USER_AGENT = (
 # Schema requires callBackUrl even when polling record-info endpoints.
 _PLACEHOLDER_CALLBACK = SUNO_PLACEHOLDER_CALLBACK
 
-SUNO_POLL_INTERVAL = 5
-SUNO_POLL_TIMEOUT = 420
-SUNO_TIMEOUT = 60
+from settings import settings as _settings
 
-SUNO_MODELS = {
-    'suno-v6': {'id': 'V6', 'label': 'Suno V6', 'desc': 'Лучшее качество, живые вокалы'},
-    'suno-v6-wild': {'id': 'V6_WILD', 'label': 'Suno V6 Wild', 'desc': 'Смелые эксперименты'},
-    'suno-v6-mini': {'id': 'V6_MINI', 'label': 'Suno V6 Mini', 'desc': 'Быстро и дёшево'},
-}
+SUNO_POLL_INTERVAL = _settings.music.suno_poll_interval
+SUNO_POLL_TIMEOUT = _settings.music.suno_poll_timeout
+SUNO_TIMEOUT = _settings.music.suno_timeout
+
+SUNO_MODELS = {k: dict(v) for k, v in _settings.music.suno_models.items()}
 
 SUNO_ALL_MODELS = {
     **SUNO_MODELS,
-    'suno-v5-5': {'id': 'V5_5', 'label': 'Suno V5.5', 'desc': 'Legacy · кастомный голос'},
-    'suno-v5': {'id': 'V5', 'label': 'Suno V5', 'desc': 'Legacy · быстрая'},
-    'suno-v4-5plus': {'id': 'V4_5PLUS', 'label': 'Suno V4.5+', 'desc': 'Legacy · богатый тембр'},
-    'suno-v4-5all': {'id': 'V4_5ALL', 'label': 'Suno V4.5 All', 'desc': 'Legacy · структура'},
-    'suno-v4-5': {'id': 'V4_5', 'label': 'Suno V4.5', 'desc': 'Legacy · до 8 мин'},
-    'suno-v4': {'id': 'V4', 'label': 'Suno V4', 'desc': 'Legacy · до 4 мин'},
+    **{k: dict(v) for k, v in _settings.music.suno_legacy_models.items()},
 }
 
 _MODEL_ID_SET = {v['id'] for v in SUNO_ALL_MODELS.values()}
@@ -209,7 +203,7 @@ async def _call_with_keys(
     last_error = 'Suno не ответил.'
     last_message = last_error
 
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         for key in keys:
             try:
                 if method.upper() == 'GET':
@@ -253,108 +247,12 @@ async def _download_bytes(session: aiohttp.ClientSession, url: str, timeout: int
     return None
 
 
-# ── File Upload API (https://sunoapiorg.redpandaai.co) ───────────────────
-
-async def upload_file_stream(
-    data: bytes,
-    filename: str,
-    upload_path: str = 'suno/uploads',
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/file-stream-upload — multipart upload (TTL 3 days)."""
-    keys = await load_suno_keys()
-    if not keys:
-        return None, 'Нет живых ключей Suno для загрузки файла.'
-
-    last_err = 'Не удалось загрузить файл.'
-    async with aiohttp.ClientSession() as session:
-        for key in keys:
-            form = aiohttp.FormData()
-            form.add_field('file', data, filename=filename)
-            form.add_field('uploadPath', upload_path.strip('/'))
-            form.add_field('fileName', filename)
-            headers = {'Authorization': f'Bearer {key}', 'User-Agent': _USER_AGENT}
-            try:
-                async with session.post(
-                    f'{SUNO_UPLOAD_BASE_URL}/api/file-stream-upload',
-                    data=form,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=180),
-                ) as resp:
-                    body: dict[str, Any]
-                    try:
-                        body = await resp.json()
-                    except Exception:
-                        body = {'msg': (await resp.text())[:200]}
-            except Exception as e:
-                last_err = f'{type(e).__name__}: {e}'
-                continue
-
-            if body.get('code') == 200 or body.get('success') is True:
-                info = body.get('data')
-                if isinstance(info, dict) and info.get('downloadUrl'):
-                    return info, None
-            code = body.get('code')
-            last_err = str(body.get('msg') or _code_msg(code, f'код {code}'))
-            if code == 401:
-                await remove_key(key)
-            elif code not in _KEY_ERRORS:
-                break
-    return None, f'Ошибка загрузки файла: {last_err}'
-
-
-async def upload_file_base64(
-    data: bytes | str,
-    filename: str,
-    upload_path: str = 'suno/uploads',
-    mime_type: Optional[str] = None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/file-base64-upload — base64/data-URL upload (TTL 3 days)."""
-    if isinstance(data, bytes):
-        b64 = base64.b64encode(data).decode('ascii')
-        if mime_type:
-            b64 = f'data:{mime_type};base64,{b64}'
-    else:
-        b64 = data
-    payload: dict[str, Any] = {
-        'base64Data': b64,
-        'uploadPath': upload_path.strip('/'),
-    }
-    if filename:
-        payload['fileName'] = filename
-    body, _, err = await _call_with_keys(
-        'POST', '/api/file-base64-upload',
-        payload=payload, base_url=SUNO_UPLOAD_BASE_URL, timeout=120,
-    )
-    if err or not body:
-        return None, err or 'Не удалось загрузить base64.'
-    info = body.get('data') or {}
-    if not info.get('downloadUrl'):
-        return None, 'Сервер загрузки не вернул downloadUrl.'
-    return info, None
-
-
-async def upload_file_url(
-    file_url: str,
-    upload_path: str = 'suno/uploads',
-    file_name: Optional[str] = None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/file-url-upload — import remote HTTP(S) file (TTL 3 days)."""
-    payload: dict[str, Any] = {
-        'fileUrl': file_url.strip(),
-        'uploadPath': upload_path.strip('/'),
-    }
-    if file_name:
-        payload['fileName'] = file_name
-    body, _, err = await _call_with_keys(
-        'POST', '/api/file-url-upload',
-        payload=payload, base_url=SUNO_UPLOAD_BASE_URL, timeout=120,
-    )
-    if err or not body:
-        return None, err or 'Не удалось загрузить файл по URL.'
-    info = body.get('data') or {}
-    if not info.get('downloadUrl'):
-        return None, 'Сервер загрузки не вернул downloadUrl.'
-    return info, None
+# ── File Upload API (extracted to services.suno_upload) ──────────────────
+from services.suno_upload import (  # noqa: E402, F401
+    upload_file_base64,
+    upload_file_stream,
+    upload_file_url,
+)
 
 
 # ── Shared track polling & download ──────────────────────────────────────
@@ -477,7 +375,7 @@ async def _submit_and_await_music(
     if not task_id:
         return None, 'Suno не вернул taskId.'
     logger.info(f'Suno {path} task created: {task_id}')
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         return await _await_tracks(session, task_id, key, status_cb, cancel_event)
 
 
@@ -602,7 +500,7 @@ async def generate_suno(
     last_error = 'Suno не ответил.'
     last_message = last_error
 
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         for key in keys:
             try:
                 _, body = await _post(session, '/generate', key, payload)
@@ -632,386 +530,22 @@ async def generate_suno(
     return None, _format_key_pool_error(last_error, last_message, key_errors, codes_seen)
 
 
-# ── Music Editing & Transformation Endpoints ─────────────────────────────
-
-async def extend_suno(
-    audio_id: str,
-    *,
-    task_id: str = '',
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/extend — extend an existing track."""
-    model_id = resolve_model_id(model_key) or 'V6'
-    cfg = cfg or {}
-    instrumental = str(cfg.get('instrumental', '0')) == '1'
-    payload: dict[str, Any] = {
-        'audioId': audio_id,
-        'model': model_id,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-        'instrumental': instrumental,
-    }
-    if task_id:
-        payload['taskId'] = task_id
-    if cfg.get('continue_at') is not None and float(cfg['continue_at']) > 0:
-        payload['continueAt'] = round(float(cfg['continue_at']), 2)
-    if cfg.get('lyrics') and not instrumental:
-        payload['lyrics'] = str(cfg['lyrics'])[:5000]
-    if cfg.get('style'):
-        payload['style'] = str(cfg['style'])[:1000]
-    if cfg.get('title'):
-        payload['title'] = str(cfg['title'])[:100]
-    if cfg.get('neg'):
-        payload['negativeTags'] = str(cfg['neg'])[:1000]
-    _apply_common_controls(payload, cfg, allow_duration=False, model_id=model_id)
-    return await _submit_and_await_music('/generate/extend', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def upload_cover_suno(
-    *,
-    upload_url: str = '',
-    task_id: str = '',
-    audio_id: str = '',
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/upload-cover — restyle uploaded audio or existing track."""
-    model_id = resolve_model_id(model_key) or 'V6'
-    cfg = cfg or {}
-    instrumental = str(cfg.get('instrumental', '0')) == '1'
-    payload: dict[str, Any] = {
-        'model': model_id,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-        'instrumental': instrumental,
-    }
-    if upload_url:
-        payload['uploadUrl'] = upload_url
-    elif task_id and audio_id:
-        payload['taskId'] = task_id
-        payload['audioId'] = audio_id
-    else:
-        return None, 'Нужен либо uploadUrl, либо taskId + audioId.'
-
-    if cfg.get('lyrics') and not instrumental:
-        payload['lyrics'] = str(cfg['lyrics'])[:5000]
-    if cfg.get('style'):
-        payload['style'] = str(cfg['style'])[:1000]
-    if cfg.get('title'):
-        payload['title'] = str(cfg['title'])[:80]
-    if cfg.get('neg'):
-        payload['negativeTags'] = str(cfg['neg'])[:1000]
-    _apply_common_controls(payload, cfg, allow_duration=True, model_id=model_id)
-    return await _submit_and_await_music('/generate/upload-cover', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def upload_extend_suno(
-    upload_url: str,
-    *,
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/upload-extend — upload audio and extend in same style."""
-    model_id = resolve_model_id(model_key) or 'V6'
-    cfg = cfg or {}
-    instrumental = str(cfg.get('instrumental', '0')) == '1'
-    payload: dict[str, Any] = {
-        'uploadUrl': upload_url,
-        'model': model_id,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-        'instrumental': instrumental,
-    }
-    if cfg.get('continue_at') is not None and float(cfg['continue_at']) > 0:
-        payload['continueAt'] = round(float(cfg['continue_at']), 2)
-    if cfg.get('lyrics') and not instrumental:
-        payload['lyrics'] = str(cfg['lyrics'])[:5000]
-    if cfg.get('style'):
-        payload['style'] = str(cfg['style'])[:1000]
-    if cfg.get('title'):
-        payload['title'] = str(cfg['title'])[:100]
-    if cfg.get('neg'):
-        payload['negativeTags'] = str(cfg['neg'])[:1000]
-    _apply_common_controls(payload, cfg, allow_duration=False, model_id=model_id)
-    return await _submit_and_await_music('/generate/upload-extend', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def add_instrumental_suno(
-    upload_url: str,
-    title: str,
-    tags: str,
-    negative_tags: str,
-    *,
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/add-instrumental — add backing music to vocal/melody."""
-    model_id = resolve_model_id(model_key) or 'V6'
-    cfg = cfg or {}
-    payload: dict[str, Any] = {
-        'uploadUrl': upload_url,
-        'title': (title or 'Instrumental')[:80],
-        'tags': (tags or 'modern pop, clean mix')[:1000],
-        'negativeTags': (negative_tags or 'noise, distortion')[:1000],
-        'model': model_id,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    if cfg.get('lyrics'):
-        payload['lyrics'] = str(cfg['lyrics'])[:5000]
-    _apply_common_controls(payload, cfg, allow_duration=False, model_id=model_id)
-    return await _submit_and_await_music('/generate/add-instrumental', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def add_vocals_suno(
-    upload_url: str,
-    title: str,
-    style: str,
-    negative_tags: str,
-    *,
-    lyrics: str = '',
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/add-vocals — layer AI vocals onto instrumental."""
-    model_id = resolve_model_id(model_key) or 'V6'
-    cfg = cfg or {}
-    payload: dict[str, Any] = {
-        'uploadUrl': upload_url,
-        'title': (title or 'Vocals')[:80],
-        'style': (style or 'pop, expressive vocals')[:1000],
-        'negativeTags': (negative_tags or 'harsh noise')[:1000],
-        'model': model_id,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    lyr = (lyrics or cfg.get('lyrics') or '').strip()
-    if lyr:
-        payload['lyrics'] = lyr[:5000]
-        payload['prompt'] = lyr[:5000]
-    _apply_common_controls(payload, cfg, allow_duration=False, model_id=model_id)
-    return await _submit_and_await_music('/generate/add-vocals', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def replace_section_suno(
-    *,
-    infill_start_s: float,
-    infill_end_s: float,
-    prompt: str,
-    full_lyrics: str,
-    tags: str,
-    title: str,
-    task_id: str = '',
-    audio_id: str = '',
-    upload_url: str = '',
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/replace-section — replace >=10s segment (infill)."""
-    start_s = round(float(infill_start_s), 2)
-    end_s = round(float(infill_end_s), 2)
-    if end_s - start_s < 10.0:
-        return None, 'Интервал замены должен быть не меньше 10 секунд.'
-
-    cfg = cfg or {}
-    payload: dict[str, Any] = {
-        'prompt': (prompt or '')[:5000],
-        'fullLyrics': (full_lyrics or prompt or '')[:5000],
-        'tags': (tags or 'pop')[:1000],
-        'title': (title or 'Edited Track')[:80],
-        'infillStartS': start_s,
-        'infillEndS': end_s,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    if cfg.get('lyrics'):
-        payload['lyrics'] = str(cfg['lyrics'])[:5000]
-    if cfg.get('neg'):
-        payload['negativeTags'] = str(cfg['neg'])[:1000]
-
-    if upload_url:
-        model_id = resolve_model_id(model_key) or 'V6'
-        payload['uploadUrl'] = upload_url
-        payload['model'] = model_id
-    elif task_id and audio_id:
-        payload['taskId'] = task_id
-        payload['audioId'] = audio_id
-        model_id = 'V6'
-    else:
-        return None, 'Нужен либо uploadUrl, либо taskId + audioId.'
-
-    _apply_common_controls(payload, cfg, allow_duration=False, model_id=model_id)
-    return await _submit_and_await_music('/generate/replace-section', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def mashup_suno(
-    upload_urls: list[str],
-    *,
-    model_key: str = 'V6',
-    cfg: Optional[dict] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/mashup — mix 2 uploaded audio files."""
-    if len(upload_urls) < 2:
-        return None, 'Для мэшапа нужны 2 аудиофайла.'
-    model_id = resolve_model_id(model_key) or 'V6'
-    cfg = cfg or {}
-    payload: dict[str, Any] = {
-        'uploadUrlList': upload_urls[:2],
-        'model': model_id,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    if cfg.get('lyrics'):
-        payload['lyrics'] = str(cfg['lyrics'])[:5000]
-    if cfg.get('style'):
-        payload['style'] = str(cfg['style'])[:1000]
-    if cfg.get('title'):
-        payload['title'] = str(cfg['title'])[:80]
-    _apply_common_controls(payload, cfg, allow_duration=True, model_id=model_id)
-    return await _submit_and_await_music('/generate/mashup', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def generate_persona(
-    task_id: str,
-    audio_id: str,
-    name: str,
-    description: str,
-    *,
-    vocal_start: float = 0.0,
-    vocal_end: float = 30.0,
-    style: str = '',
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/v1/generate/generate-persona — create reusable style persona."""
-    payload: dict[str, Any] = {
-        'taskId': task_id,
-        'audioId': audio_id,
-        'name': name[:80],
-        'description': description[:500],
-        'vocalStart': max(0.0, float(vocal_start)),
-        'vocalEnd': max(float(vocal_start) + 1.0, float(vocal_end)),
-    }
-    if style:
-        payload['style'] = style[:200]
-    body, _, err = await _call_with_keys('POST', '/generate/generate-persona', payload=payload)
-    if err or not body:
-        return None, err or 'Не удалось создать персону.'
-    return body.get('data') or {}, None
-
-
-# ── Sounds & Speech Endpoints ────────────────────────────────────────────
-
-SUNO_SOUND_KEYS = (
-    'Any',
-    'Cm', 'C#m', 'Dm', 'D#m', 'Em', 'Fm', 'F#m', 'Gm', 'G#m', 'Am', 'A#m', 'Bm',
-    'C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B',
+# Re-export editing, sounds, speech, record-info & credits from services.suno_editing
+from services.suno_editing import (  # noqa: E402, F401
+    SUNO_SOUND_KEYS,
+    add_instrumental_suno,
+    add_vocals_suno,
+    extend_suno,
+    generate_persona,
+    generate_sounds,
+    generate_speech,
+    get_music_record_info,
+    get_remaining_credits,
+    mashup_suno,
+    replace_section_suno,
+    upload_cover_suno,
+    upload_extend_suno,
 )
-
-
-async def generate_sounds(
-    prompt: str,
-    *,
-    model_key: str = 'V6',
-    sound_loop: bool = False,
-    sound_tempo: Optional[int] = None,
-    sound_key: str = 'Any',
-    grab_lyrics: bool = False,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/sounds — SFX, loops, ambient sounds."""
-    model_id = resolve_model_id(model_key) or 'V6'
-    payload: dict[str, Any] = {
-        'prompt': (prompt or '').strip()[:500],
-        'model': model_id,
-        'soundLoop': bool(sound_loop),
-        'soundKey': sound_key if sound_key in SUNO_SOUND_KEYS else 'Any',
-        'grabLyrics': bool(grab_lyrics),
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    if sound_tempo is not None and 1 <= int(sound_tempo) <= 300:
-        payload['soundTempo'] = int(sound_tempo)
-    return await _submit_and_await_music('/generate/sounds', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-async def generate_speech(
-    *,
-    custom_mode: bool = False,
-    prompt: str = '',
-    script: str = '',
-    tone: str = '',
-    variety: Optional[int] = None,
-    vocal_gender: str = '',
-    background_music: Optional[bool] = None,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[list[dict]], Optional[str]]:
-    """POST /api/v1/generate/speech — expressive spoken audio (V6 Mini)."""
-    if not custom_mode:
-        clean_prompt = (prompt or '').strip()[:3000]
-        if not clean_prompt:
-            return None, 'Укажи описание сцены (prompt).'
-        payload: dict[str, Any] = {
-            'customMode': False,
-            'prompt': clean_prompt,
-            'callBackUrl': _PLACEHOLDER_CALLBACK,
-        }
-    else:
-        clean_script = (script or '').strip()[:5000]
-        if not clean_script:
-            return None, 'Укажи текст речи (script).'
-        payload = {
-            'customMode': True,
-            'script': clean_script,
-            'callBackUrl': _PLACEHOLDER_CALLBACK,
-        }
-        if tone and tone.strip():
-            payload['tone'] = tone.strip()[:1000]
-        if variety is not None:
-            payload['variety'] = max(0, min(4, int(variety)))
-        if vocal_gender in ('m', 'f'):
-            payload['vocalGender'] = vocal_gender
-        if background_music is not None:
-            payload['backgroundMusic'] = bool(background_music)
-    return await _submit_and_await_music('/generate/speech', payload, status_cb=status_cb, cancel_event=cancel_event)
-
-
-# ── Record Info & Credits ────────────────────────────────────────────────
-
-async def get_music_record_info(task_id: str) -> Tuple[Optional[dict], Optional[str]]:
-    """GET /api/v1/generate/record-info — inspect any music/sound/speech task."""
-    body, _, err = await _call_with_keys('GET', '/generate/record-info', params={'taskId': task_id.strip()})
-    if err or not body:
-        return None, err or 'Не удалось получить статус задачи.'
-    return body.get('data') or {}, None
-
-
-async def get_remaining_credits() -> Tuple[Optional[list[dict]], Optional[str]]:
-    """GET /api/v1/generate/credit — check credits across all live Suno keys."""
-    keys = await load_suno_keys()
-    if not keys:
-        return None, 'Нет живых ключей Suno в KeyHunter.'
-    results: list[dict] = []
-    async with aiohttp.ClientSession() as session:
-        for key in keys:
-            try:
-                _, body = await _get(session, '/generate/credit', key)
-                if body.get('code') == 200:
-                    results.append({'key': f'{key[:8]}…{key[-4:]}', 'credits': int(body.get('data') or 0), 'ok': True})
-                else:
-                    results.append({'key': f'{key[:8]}…{key[-4:]}', 'credits': None, 'ok': False,
-                                    'error': body.get('msg') or str(body.get('code'))})
-            except Exception as e:
-                results.append({'key': f'{key[:8]}…{key[-4:]}', 'credits': None, 'ok': False,
-                                'error': f'{type(e).__name__}: {e}'})
-    return results, None
 
 
 # Re-export post-processing, lyrics, covers, recovery, stems, MIDI, MP4 & Voice

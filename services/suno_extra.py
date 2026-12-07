@@ -3,6 +3,7 @@ WAV, stem separation, MIDI (+ SMF encoder), MP4 video, and Suno Voice.
 """
 
 import logging
+from utils import http_session
 import struct
 from typing import Any, Optional, Tuple
 
@@ -110,7 +111,7 @@ async def generate_lyrics(
         return None, 'Suno не вернул taskId для текста.'
 
     waited = 0
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         while waited <= 180:
             if _is_cancelled(cancel_event):
                 return None, 'Генерация текста отменена.'
@@ -237,7 +238,7 @@ async def generate_music_cover(
     cover_task_id = (body.get('data') or {}).get('taskId') or task_id.strip()
 
     waited = 0
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         while waited <= 180:
             if _is_cancelled(cancel_event):
                 return None, 'Генерация обложки отменена.'
@@ -306,7 +307,7 @@ async def recover_audio(
         return None, 'Suno не вернул task_id восстановления.'
 
     waited = 0
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         while waited <= 180:
             if _is_cancelled(cancel_event):
                 return None, 'Восстановление отменено.'
@@ -372,7 +373,7 @@ async def convert_to_wav(
         return None, 'Suno не вернул taskId для WAV.'
 
     waited = 0
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         while waited <= 300:
             if _is_cancelled(cancel_event):
                 return None, 'Конвертация WAV отменена.'
@@ -444,7 +445,7 @@ async def separate_vocals(
         return None, 'Suno не вернул taskId для разделения.'
 
     waited = 0
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         while waited <= SUNO_POLL_TIMEOUT:
             if _is_cancelled(cancel_event):
                 return None, 'Разделение отменено.'
@@ -497,128 +498,13 @@ async def separate_vocals(
     return None, 'Таймаут разделения стемов.'
 
 
-# ── MIDI Generation & Pure-Python SMF Encoder ────────────────────────────
-
-async def get_midi_details(task_id: str) -> Tuple[Optional[dict], Optional[str]]:
-    """GET /api/v1/midi/record-info."""
-    body, _, err = await _call_with_keys('GET', '/midi/record-info', params={'taskId': task_id.strip()})
-    if err or not body:
-        return None, err or 'Не удалось получить статус MIDI.'
-    return body.get('data') or {}, None
-
-
-async def generate_midi(
-    sep_task_id: str,
-    *,
-    audio_id: str = '',
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/v1/midi/generate + poll GET /api/v1/midi/record-info."""
-    if _is_cancelled(cancel_event):
-        return None, 'Отменено.'
-    payload: dict[str, Any] = {
-        'taskId': sep_task_id.strip(),
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    if audio_id:
-        payload['audioId'] = audio_id.strip()
-
-    body, key, err = await _call_with_keys('POST', '/midi/generate', payload=payload)
-    if err or not body or not key:
-        return None, err or 'Не удалось запустить генерацию MIDI.'
-    midi_task_id = (body.get('data') or {}).get('taskId')
-    if not midi_task_id:
-        return None, 'Suno не вернул taskId для MIDI.'
-
-    waited = 0
-    async with aiohttp.ClientSession() as session:
-        while waited <= 300:
-            if _is_cancelled(cancel_event):
-                return None, 'Генерация MIDI отменена.'
-            _, poll = await _get(session, '/midi/record-info', key, {'taskId': midi_task_id})
-            data = poll.get('data') or {}
-            flag = data.get('successFlag')
-            if flag == 1 or str(flag).upper() == 'SUCCESS':
-                midi_data = data.get('midiData') or {}
-                midi_bytes = build_midi_bytes(midi_data)
-                return {
-                    'task_id': midi_task_id,
-                    'midi_data': midi_data,
-                    'midi_bytes': midi_bytes,
-                }, None
-            if flag in (2, 3) or str(flag).endswith('_FAILED'):
-                return None, f"Ошибка MIDI: {data.get('errorMessage') or f'flag={flag}'}"
-            if status_cb:
-                try:
-                    await status_cb(f'Извлекаю MIDI-ноты… ({waited}с)')
-                except Exception:
-                    pass
-            if await _wait_or_cancel(cancel_event, 4):
-                return None, 'Генерация MIDI отменена.'
-            waited += 4
-    return None, 'Таймаут генерации MIDI.'
-
-
-def _vlq(val: int) -> bytes:
-    """Encode non-negative integer as MIDI Variable-Length Quantity."""
-    val = max(0, int(val))
-    out = [val & 0x7F]
-    val >>= 7
-    while val:
-        out.append((val & 0x7F) | 0x80)
-        val >>= 7
-    return bytes(reversed(out))
-
-
-def build_midi_bytes(midi_data: dict, ppqn: int = 480, bpm: int = 120) -> bytes:
-    """Encode Suno midiData ({instruments: [{name, notes: [{pitch, start, end, velocity}]}]})
-    into a playable Standard MIDI File (Format 1).
-    """
-    instruments = (midi_data or {}).get('instruments') or []
-    tempo_us = int(60_000_000 / max(20, bpm))
-    ticks_per_sec = ppqn * (bpm / 60.0)
-
-    tracks_raw: list[bytes] = []
-    # Track 0: tempo meta track
-    t0 = bytearray()
-    t0 += b'\x00\xff\x51\x03' + tempo_us.to_bytes(3, 'big')
-    t0 += b'\x00\xff\x2f\x00'
-    tracks_raw.append(bytes(t0))
-
-    for idx, inst in enumerate(instruments):
-        name = str(inst.get('name') or f'Track {idx + 1}')
-        is_drums = 'drum' in name.lower() or 'perc' in name.lower()
-        channel = 9 if is_drums else (idx % 15 if idx % 15 < 9 else (idx % 15) + 1)
-        events: list[tuple[int, int, bytes]] = []
-        for note in inst.get('notes') or []:
-            try:
-                pitch = max(0, min(127, int(note.get('pitch', 60))))
-                start_s = max(0.0, float(note.get('start', 0.0)))
-                end_s = max(start_s + 0.02, float(note.get('end', start_s + 0.1)))
-                vel_f = float(note.get('velocity', 0.8))
-                vel = max(1, min(127, int(round(vel_f * 127)) if vel_f <= 1.0 else int(vel_f)))
-            except (TypeError, ValueError):
-                continue
-            on_tick = int(round(start_s * ticks_per_sec))
-            off_tick = max(on_tick + 1, int(round(end_s * ticks_per_sec)))
-            events.append((on_tick, 1, bytes([0x90 | channel, pitch, vel])))
-            events.append((off_tick, 0, bytes([0x80 | channel, pitch, 0])))
-
-        events.sort(key=lambda e: (e[0], e[1]))
-        buf = bytearray()
-        name_bytes = name.encode('utf-8')[:64]
-        buf += b'\x00\xff\x03' + _vlq(len(name_bytes)) + name_bytes
-        last_tick = 0
-        for tick, _, msg in events:
-            buf += _vlq(tick - last_tick) + msg
-            last_tick = tick
-        buf += b'\x00\xff\x2f\x00'
-        tracks_raw.append(bytes(buf))
-
-    header = b'MThd' + struct.pack('>IHHH', 6, 1, len(tracks_raw), ppqn)
-    body = b''.join(b'MTrk' + struct.pack('>I', len(t)) + t for t in tracks_raw)
-    return header + body
+# ── MIDI Generation & Pure-Python SMF Encoder (services.suno_midi) ───────
+from services.suno_midi import (  # noqa: E402, F401
+    _vlq,
+    build_midi_bytes,
+    generate_midi,
+    get_midi_details,
+)
 
 
 # ── Music Video (MP4) ────────────────────────────────────────────────────
@@ -661,7 +547,7 @@ async def create_music_video(
         return None, 'Suno не вернул taskId для видео.'
 
     waited = 0
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         while waited <= SUNO_POLL_TIMEOUT:
             if _is_cancelled(cancel_event):
                 return None, 'Создание видео отменено.'
@@ -685,157 +571,14 @@ async def create_music_video(
     return None, 'Таймаут создания MP4.'
 
 
-# ── Suno Voice (Custom Singing Voice — 6 Endpoints) ──────────────────────
+# ── Suno Voice (Custom Singing Voice — extracted to services/suno_voices.py) ──
 
-async def voice_validate_info(task_id: str) -> Tuple[Optional[dict], Optional[str]]:
-    """GET /api/v1/voice/validate-info."""
-    body, _, err = await _call_with_keys('GET', '/voice/validate-info', params={'taskId': task_id.strip()})
-    if err or not body:
-        return None, err or 'Не удалось получить проверочную фразу.'
-    return body.get('data') or {}, None
-
-
-async def _poll_voice_validate(
-    session: aiohttp.ClientSession,
-    task_id: str,
-    key: str,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    waited = 0
-    while waited <= 180:
-        if _is_cancelled(cancel_event):
-            return None, 'Отменено.'
-        _, poll = await _get(session, '/voice/validate-info', key, {'taskId': task_id})
-        data = poll.get('data') or {}
-        st = str(data.get('status') or '')
-        if st in ('wait_validating', 'success') and data.get('validateInfo'):
-            return data, None
-        if st in ('processing_validate_fail', 'fail'):
-            return None, f"Ошибка валидации: {data.get('errorMessage') or st}"
-        if status_cb:
-            try:
-                await status_cb(f'Готовлю проверочную фразу… ({waited}с)')
-            except Exception:
-                pass
-        if await _wait_or_cancel(cancel_event, 3):
-            return None, 'Отменено.'
-        waited += 3
-    return None, 'Таймаут подготовки проверочной фразы.'
-
-
-async def voice_validate(
-    voice_url: str,
-    vocal_start_s: int,
-    vocal_end_s: int,
-    *,
-    language: str = 'ru',
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/v1/voice/validate + poll GET /api/v1/voice/validate-info."""
-    if int(vocal_end_s) <= int(vocal_start_s):
-        return None, 'Конец фрагмента должен быть больше начала.'
-    payload = {
-        'voiceUrl': voice_url.strip(),
-        'vocalStartS': max(0, int(vocal_start_s)),
-        'vocalEndS': int(vocal_end_s),
-        'language': language,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    body, key, err = await _call_with_keys('POST', '/voice/validate', payload=payload)
-    if err or not body or not key:
-        return None, err or 'Не удалось начать создание голоса.'
-    task_id = (body.get('data') or {}).get('taskId')
-    if not task_id:
-        return None, 'Suno не вернул taskId валидации.'
-    async with aiohttp.ClientSession() as session:
-        return await _poll_voice_validate(session, task_id, key, status_cb, cancel_event)
-
-
-async def voice_regenerate(
-    task_id: str,
-    *,
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/v1/voice/regenerate (uses calBackUrl per API schema) + poll validate-info."""
-    payload = {
-        'taskId': task_id.strip(),
-        'calBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    body, key, err = await _call_with_keys('POST', '/voice/regenerate', payload=payload)
-    if err or not body or not key:
-        return None, err or 'Не удалось обновить фразу.'
-    new_tid = (body.get('data') or {}).get('taskId') or task_id.strip()
-    async with aiohttp.ClientSession() as session:
-        return await _poll_voice_validate(session, new_tid, key, status_cb, cancel_event)
-
-
-async def voice_record_info(task_id: str) -> Tuple[Optional[dict], Optional[str]]:
-    """GET /api/v1/voice/record-info."""
-    body, _, err = await _call_with_keys('GET', '/voice/record-info', params={'taskId': task_id.strip()})
-    if err or not body:
-        return None, err or 'Не удалось получить данные голоса.'
-    return body.get('data') or {}, None
-
-
-async def voice_generate(
-    task_id: str,
-    verify_url: str,
-    *,
-    voice_name: str = '',
-    description: str = '',
-    style: str = '',
-    singer_skill_level: str = 'beginner',
-    status_cb=None,
-    cancel_event=None,
-) -> Tuple[Optional[dict], Optional[str]]:
-    """POST /api/v1/voice/generate + poll GET /api/v1/voice/record-info."""
-    payload: dict[str, Any] = {
-        'taskId': task_id.strip(),
-        'verifyUrl': verify_url.strip(),
-        'singerSkillLevel': singer_skill_level,
-        'callBackUrl': _PLACEHOLDER_CALLBACK,
-    }
-    if voice_name:
-        payload['voiceName'] = voice_name[:80]
-    if description:
-        payload['description'] = description[:300]
-    if style:
-        payload['style'] = style[:200]
-
-    body, key, err = await _call_with_keys('POST', '/voice/generate', payload=payload)
-    if err or not body or not key:
-        return None, err or 'Не удалось запустить создание голоса.'
-    gen_tid = (body.get('data') or {}).get('taskId') or task_id.strip()
-
-    waited = 0
-    async with aiohttp.ClientSession() as session:
-        while waited <= SUNO_POLL_TIMEOUT:
-            if _is_cancelled(cancel_event):
-                return None, 'Отменено.'
-            _, poll = await _get(session, '/voice/record-info', key, {'taskId': gen_tid})
-            data = poll.get('data') or {}
-            st = str(data.get('status') or '')
-            if st == 'success' and data.get('voiceId'):
-                return data, None
-            if st in ('processing_validate_fail', 'fail'):
-                return None, f"Ошибка создания голоса: {data.get('errorMessage') or st}"
-            if status_cb:
-                try:
-                    await status_cb(f'Обучаю голос… ({waited}с)')
-                except Exception:
-                    pass
-            if await _wait_or_cancel(cancel_event, SUNO_POLL_INTERVAL):
-                return None, 'Отменено.'
-            waited += SUNO_POLL_INTERVAL
-    return None, 'Таймаут создания голоса.'
-
-
-async def voice_check_availability(task_id: str) -> Tuple[Optional[bool], Optional[str]]:
-    """POST /api/v1/voice/check-voice (snake_case task_id per API schema)."""
-    body, _, err = await _call_with_keys('POST', '/voice/check-voice', payload={'task_id': task_id.strip()})
-    if err or not body:
-        return None, err or 'Не удалось проверить доступность голоса.'
-    return bool((body.get('data') or {}).get('isAvailable')), None
+from services.suno_voices import (  # noqa: E402, F401
+    _poll_voice_validate,
+    voice_check_availability,
+    voice_generate,
+    voice_record_info,
+    voice_regenerate,
+    voice_validate,
+    voice_validate_info,
+)

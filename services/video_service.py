@@ -111,7 +111,7 @@ async def start_veo_generation(prompt: str, model: str=VEO_DEFAULT_MODEL, image_
 
 async def poll_veo_operation(operation_name: str, api_key: str, state_data: dict = None) -> tuple:
     poll_url = _gemini_url(operation_name)
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         for i in range(60):
             await asyncio.sleep(5)
             if state_data:
@@ -164,7 +164,7 @@ async def fetch_veo_models() -> list:
     if not keys:
         return []
     url = _gemini_url("models") + "?pageSize=200"
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         try:
             async with session.get(url, headers=_gemini_headers(keys[0]), timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 200:
@@ -224,7 +224,7 @@ async def _sanitize_video_prompt(prompt: str) -> Optional[str]:
     payload = {'contents': [{'parts': [{'text': instruction}]}]}
     for key in keys[:10]:
         try:
-            async with aiohttp.ClientSession() as s:
+            async with http_session() as s:
                 async with s.post(_gemini_url(f'models/{GEMINI_MULTIMODAL_MODEL}:generateContent'), json=payload, headers=_gemini_headers(key), timeout=aiohttp.ClientTimeout(total=30)) as r:
                     if r.status == 200:
                         data = await r.json()

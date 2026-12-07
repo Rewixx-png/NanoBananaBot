@@ -1214,6 +1214,7 @@ class UxContractsTest(unittest.TestCase):
         groq = AsyncMock(return_value="groq reply")
         sonnet = AsyncMock(return_value="sonnet reply")
         with (
+            patch.object(text_service, "DEEPSEEK_MODEL", "deepseek-v4-flash"),
             patch.object(text_service, "deepseek_text", deepseek, create=True),
             patch.object(text_service, "generate_text_with_openrouter", sonnet, create=True),
             patch("services.groq_service.generate_text_with_groq", new=groq),
@@ -1665,6 +1666,7 @@ class UxContractsTest(unittest.TestCase):
         ):
             data = asyncio.run(deepseek_service.deepseek_chat(
                 messages=[{"role": "user", "content": "привет"}],
+                model="deepseek-v4-flash",
                 max_tokens=50,
             ))
 

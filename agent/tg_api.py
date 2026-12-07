@@ -1,5 +1,6 @@
 """Telegram Bot API tools and dispatch for NanoHatani agent."""
 import time
+from utils import http_session
 
 from typing import Callable, Optional, Tuple
 
@@ -22,7 +23,7 @@ async def _tg_api(method: str, params: dict) -> dict:
     base = (_BASE or "https://api.telegram.org").rstrip("/")
     url = f"{base}/bot{_TK}/{method}"
     try:
-        async with aiohttp.ClientSession() as s:
+        async with http_session() as s:
             async with s.post(url, json=params,
                               timeout=aiohttp.ClientTimeout(total=10)) as r:
                 return await r.json()

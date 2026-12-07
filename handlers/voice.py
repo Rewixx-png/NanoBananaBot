@@ -4,7 +4,6 @@
 import asyncio
 import logging
 import os as _os
-import subprocess
 import tempfile
 import time
 import uuid
@@ -28,6 +27,8 @@ from database.voice import (
     get_settings, save_settings,
 )
 from config import AUTO_VOICE_CAPTION, OWNER_USER_ID
+from settings import settings as _settings
+from state import TTLDict, register_ttl_store
 from utils import check_membership
 from handlers.common import _track_user, safe_send
 
@@ -48,7 +49,7 @@ class VoiceState(StatesGroup):
     waiting_for_changer_audio = State()
     waiting_for_changer_voice = State()
 
-_AUDIO_FOR_CLONE: dict[int, bytes] = {}
+_AUDIO_FOR_CLONE: dict[int, bytes] = register_ttl_store(TTLDict(ttl=1800, max_size=50))
 _voice_active_users: set[int] = set()
 
 async def _clear_voice_state(user_id: int, state: FSMContext) -> None:
@@ -99,79 +100,22 @@ async def _enter_voice_flow(callback: types.CallbackQuery, state: FSMContext, us
 def is_voice_active(user_id: int) -> bool:
     return user_id in _voice_active_users
 
-def _reply_kwargs(message: Message) -> dict:
-    kw = {}
-    if message.chat.is_forum and message.message_thread_id:
-        kw["message_thread_id"] = message.message_thread_id
-    return kw
-
-VOICE_MENU_TEXT = (
-    "<b>Голос и аудио</b>\n"
-    "Озвучка, клоны, дизайн голоса, музыка, звуки, очистка, смена голоса и распознавание речи."
+from handlers.voice_menu import (
+    VOICE_MENU_TEXT,
+    _DEFAULT_VOICES,
+    _DEFAULT_VOICE_IDS,
+    _VOICE_CHANGER_DEFAULTS,
+    _main_menu_keyboard,
+    _reply_kwargs,
+    _settings_keyboard,
+    _tts_voice_keyboard,
+    _voice_info_keyboard,
+    _voice_picker_keyboard,
 )
-
-
-def _main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Озвучить текст", callback_data="voice:tts")],
-        [InlineKeyboardButton(text="Мои голоса", callback_data="voice:my"), InlineKeyboardButton(text="Дизайн голоса", callback_data="voice:design")],
-        [InlineKeyboardButton(text="Музыка", callback_data="voice:music"), InlineKeyboardButton(text="Звуки", callback_data="voice:sfx")],
-        [InlineKeyboardButton(text="Очистить шум", callback_data="voice:iso"), InlineKeyboardButton(text="Распознать речь", callback_data="voice:stt")],
-        [InlineKeyboardButton(text="Voice Changer", callback_data="voice:changer"), InlineKeyboardButton(text="Сменить голос", callback_data="voice:change")],
-        [InlineKeyboardButton(text="Настройки", callback_data="voice:settings")],
-        [InlineKeyboardButton(text="Главное меню", callback_data="menu:home"), InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-    ])
-
-def _settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
-    ml = {
-        "eleven_v4": "V4",
-        "eleven_v4_turbo": "V4 Turbo",
-        "eleven_v3": "V3",
-        "eleven_flash_v2_5": "Flash",
-        "eleven_multilingual_v2": "Multi",
-    }
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Модель: {ml.get(settings['tts_model'], settings['tts_model'])}", callback_data="voice:set_model")],
-        [InlineKeyboardButton(text=f"Стабильность: {int(settings['stability']*100)}%", callback_data="voice:set_stability")],
-        [InlineKeyboardButton(text=f"Похожесть: {int(settings['similarity_boost']*100)}%", callback_data="voice:set_similarity")],
-        [InlineKeyboardButton(text=f"Стиль: {int(settings['style']*100)}%", callback_data="voice:set_style")],
-        [InlineKeyboardButton(text=f"Скорость: {settings['speed']}x", callback_data="voice:set_speed")],
-        [InlineKeyboardButton(text="Назад", callback_data="voice:main")],
-    ])
-
-_DEFAULT_VOICES = (
-    ("Rachel", "21m00Tcm4TlvDq8ikWAM"),
-    ("Domi", "AZnzlk1XvdvUeBnXmlld"),
-    ("Bella", "EXAVITQu4vr4xnSDxMaL"),
-    ("Antoni", "ErXwobaYiN019PkySvjV"),
-    ("Elli", "MF3mGyEYCl7XYWbV9V6O"),
-    ("Josh", "TxGEqnHWrfWFTfGW9XjX"),
-    ("Arnold", "VR6AewLTigWG4xSOukaG"),
-    ("Adam", "pNInz6obpgDQGcFmaJgB"),
-    ("Sam", "yoZ06aMxZJJ28mfd3POQ"),
-)
-_DEFAULT_VOICE_IDS = frozenset(voice_id for _, voice_id in _DEFAULT_VOICES)
-_VOICE_CHANGER_DEFAULTS = tuple(voice for voice in _DEFAULT_VOICES if voice[0] in {"Rachel", "Bella", "Adam"})
 
 
 async def _can_use_voice(user_id: int, voice_id: str) -> bool:
     return voice_id in _DEFAULT_VOICE_IDS or await get_voice_by_id(user_id, voice_id) is not None
-
-def _tts_voice_keyboard(user_voices: list[dict]) -> InlineKeyboardMarkup:
-    buttons = []
-    for v in user_voices[:20]:
-        buttons.append([InlineKeyboardButton(text=f"{v['name']} ({v['tier']})", callback_data=f"voice:tts_sel:{v['voice_id']}")])
-    for name, voice_id in _DEFAULT_VOICES:
-        buttons.append([InlineKeyboardButton(text=f"{name}", callback_data=f"voice:tts_sel:{voice_id}")])
-    buttons.append([InlineKeyboardButton(text="Назад", callback_data="voice:main")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-def _voice_info_keyboard(voice_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Прослушать", callback_data=f"voice:preview:{voice_id}")],
-        [InlineKeyboardButton(text="Удалить", callback_data=f"voice:delete_ask:{voice_id}")],
-        [InlineKeyboardButton(text="Назад", callback_data="voice:my")],
-    ])
 
 
 
@@ -226,13 +170,162 @@ async def cmd_voice(message: Message, state: FSMContext):
 
 # ── Callback dispatcher ─────────────────────────────────────────────────────
 
+_VOICE_FLOW_PROMPTS: dict[str, tuple[State, str]] = {
+    "voice:tts": (
+        VoiceState.waiting_for_tts_text,
+        "<b>Озвучить текст</b>\nПришли текст одним сообщением. В V3/V4 можно вставлять теги вроде [whispers], [laughs]. Для отмены /cancel.",
+    ),
+    "voice:clone": (
+        VoiceState.waiting_for_audio,
+        "<b>Добавить голос</b>\nПришли голосовое сообщение 1-5 минут.\nДля PVC нужно 30+ мин (только Creator+).\nИли /cancel.",
+    ),
+    "voice:design": (
+        VoiceState.waiting_for_voice_design_prompt,
+        "<b>Voice Design</b>\nОпиши голос словами. Пример:\n«Глубокий мужской голос с хрипотцой».\nИли /cancel.",
+    ),
+    "voice:music": (
+        VoiceState.waiting_for_music_prompt,
+        "Опиши музыку: жанр, настроение, инструменты (до 30 секунд). Или /cancel.",
+    ),
+    "voice:sfx": (
+        VoiceState.waiting_for_sfx_prompt,
+        "Опиши звук: что происходит и как звучит (до 5 секунд). Или /cancel.",
+    ),
+    "voice:iso": (
+        VoiceState.waiting_for_isolator_audio,
+        "Пришли аудио (mp3/ogg/wav), уберу шум и фон. Или /cancel.",
+    ),
+    "voice:stt": (
+        VoiceState.waiting_for_stt_audio,
+        "Пришли голосовое или аудио, распознаю речь. Если спикеров несколько — разделю по голосам. Или /cancel.",
+    ),
+    "voice:changer": (
+        VoiceState.waiting_for_changer_audio,
+        "<b>Voice Changer</b>\nПришли аудио: песню или речь до 5 минут.\nЯ выделю голос и переозвучу его выбранным голосом.\n/cancel для отмены.",
+    ),
+    "voice:change": (
+        VoiceState.waiting_for_change_audio,
+        "<b>Сменить голос (речь)</b>\nПришли аудио с речью (без музыки).\nЯ переозвучу его выбранным голосом.\n/cancel для отмены.",
+    ),
+}
+
+_VOICE_MODEL_DESCRIPTIONS: dict[str, str] = {
+    "eleven_v4": "V4 (эмоции+теги)",
+    "eleven_v4_turbo": "V4 Turbo (быстрый)",
+    "eleven_v3": "V3 (эмоции+теги)",
+    "eleven_flash_v2_5": "Flash (быстрый)",
+    "eleven_multilingual_v2": "Multilingual",
+}
+
+
+async def _handle_voice_tts_select(callback: types.CallbackQuery, state: FSMContext, uid: int, voice_id: str) -> None:
+    tts_text = (await state.get_data()).get("tts_text", "")
+    if not tts_text:
+        await callback.message.edit_text("Сначала введи текст.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
+        return
+    try:
+        user_settings = await get_settings(uid)
+        msg = await callback.message.edit_text("Генерирую")
+    except Exception as e:
+        logger.error("TTS startup failed: %s: %s", type(e).__name__, e, exc_info=True)
+        await safe_send(
+            callback.bot.send_message,
+            chat_id=callback.message.chat.id,
+            text="Не удалось запустить TTS. Текст сохранён, выбери голос ещё раз.",
+        )
+        return
+    await _clear_voice_state(uid, state)
+
+    async def _tts_dots():
+        for dots in (".", "..", "..."):
+            try:
+                await msg.edit_text(f"Генерирую{dots}")
+            except Exception:
+                break
+            await asyncio.sleep(0.4)
+
+    dots_task = asyncio.create_task(_tts_dots())
+    try:
+        audio = await asyncio.wait_for(
+            elevenlabs_tts(
+                tts_text, voice_id, model=user_settings["tts_model"],
+                stability=user_settings["stability"], similarity_boost=user_settings["similarity_boost"],
+                style=user_settings["style"], speed=user_settings["speed"],
+            ),
+            timeout=90,
+        )
+    except asyncio.TimeoutError:
+        dots_task.cancel()
+        await msg.edit_text("TTS не ответил за 90 секунд. Попробуй ещё раз.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
+        return
+    except Exception:
+        dots_task.cancel()
+        await msg.edit_text("Не удалось озвучить текст.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
+        return
+    dots_task.cancel()
+    if audio:
+        await callback.message.reply_voice(BufferedInputFile(audio, "tts.mp3"), caption=f"Текст: {tts_text[:100]}", **_reply_kwargs(callback.message))
+        await msg.delete()
+    else:
+        await msg.edit_text("TTS не сработал. Попробуй ещё раз.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
+
+
+async def _handle_voice_my_list(callback: types.CallbackQuery, uid: int) -> None:
+    voices = await get_voices(uid)
+    if not voices:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Добавить голос", callback_data="voice:clone")],
+            [InlineKeyboardButton(text="Voice Design", callback_data="voice:design")],
+            [InlineKeyboardButton(text="Назад", callback_data="voice:main")],
+        ])
+        await callback.message.edit_text(
+            "<b>Мои голоса</b>\n\nУ тебя пока нет своих голосов. Вот что можно:\n\n"
+            "<b>Добавить голос</b>: пришли ГС на 1-5 минут\n"
+            "<b>Voice Design</b>: сгенерировать голос по описанию\n"
+            "<b>Text-to-Speech</b>: встроенные голоса ElevenLabs",
+            reply_markup=kb, parse_mode="HTML",
+        )
+        return
+    buttons = [
+        [InlineKeyboardButton(text=f"{v['name']} ({v['tier']}, {v.get('duration_sec', 0) or 0:.0f}с)", callback_data=f"voice:voice_info:{v['voice_id']}")]
+        for v in voices
+    ]
+    buttons.append([InlineKeyboardButton(text="Добавить голос", callback_data="voice:clone")])
+    buttons.append([InlineKeyboardButton(text="Voice Design", callback_data="voice:design")])
+    buttons.append([InlineKeyboardButton(text="Назад", callback_data="voice:main")])
+    await callback.message.edit_text("<b>Мои голоса:</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
+
+
+async def _handle_voice_setting_picker(callback: types.CallbackQuery, uid: int, data: str) -> None:
+    field_map = {"voice:set_stability": "stability", "voice:set_similarity": "similarity_boost", "voice:set_style": "style", "voice:set_speed": "speed"}
+    label_map = {"stability": "Стабильность", "similarity_boost": "Похожесть", "style": "Стиль", "speed": "Скорость"}
+    field = field_map[data]
+    try:
+        user_settings = await get_settings(uid)
+    except Exception as e:
+        await _show_voice_failure(callback, "Не удалось загрузить настройки", e)
+        return
+    current = user_settings[field]
+    vals = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2] if field == "speed" else [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    rows = []
+    for row_vals in (vals[:3], vals[3:]):
+        btns = []
+        for v in row_vals:
+            check = "✓ " if abs(v - current) < 0.05 else ""
+            display = f"{v:.1f}x" if field == "speed" else f"{int(v * 100)}%"
+            btns.append(InlineKeyboardButton(text=f"{check}{display}", callback_data=f"voice:set_{field}_val:{v}"))
+        rows.append(btns)
+    rows.append([InlineKeyboardButton(text="Назад", callback_data="voice:settings")])
+    current_display = f"{current:.1f}x" if field == "speed" else f"{int(current * 100)}%"
+    await callback.message.edit_text(f"<b>{label_map[field]}</b>\nТекущее: {current_display}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+
+
 @voice_router.callback_query(F.data.startswith("voice:"))
 async def voice_callback(callback: types.CallbackQuery, state: FSMContext):
     data = callback.data or ""
     uid = callback.from_user.id
     if data.startswith("voice:tts_sel:"):
-        selected_voice_id = data.split(":", 2)[2]
-        if not await _can_use_voice(uid, selected_voice_id):
+        if not await _can_use_voice(uid, data.split(":", 2)[2]):
             await callback.answer("Этот голос не принадлежит тебе.", show_alert=True)
             return
     owned_voice = None
@@ -245,265 +338,105 @@ async def voice_callback(callback: types.CallbackQuery, state: FSMContext):
             break
     await callback.answer()
 
-    if data == "voice:main":
+    if data in _VOICE_FLOW_PROMPTS:
+        next_state, prompt_html = _VOICE_FLOW_PROMPTS[data]
+        await _enter_voice_flow(callback, state, uid, next_state, prompt_html)
+    elif data == "voice:main":
         await _clear_voice_state(uid, state)
         await callback.message.edit_text(VOICE_MENU_TEXT, reply_markup=_main_menu_keyboard(), parse_mode="HTML")
-
     elif data == "voice:cancel":
         await _clear_voice_state(uid, state)
         from handlers.core import _main_menu_keyboard as global_menu
         await callback.message.edit_text(
             "<b>Hatani AI</b>\nОтменил операцию. Выбирай, что делать дальше.",
-            reply_markup=global_menu(),
-            parse_mode="HTML",
+            reply_markup=global_menu(), parse_mode="HTML",
         )
-
-    elif data == "voice:tts":
-        await _enter_voice_flow(
-            callback, state, uid, VoiceState.waiting_for_tts_text,
-            "<b>Озвучить текст</b>\nПришли текст одним сообщением. В V3/V4 можно вставлять теги вроде [whispers], [laughs]. Для отмены /cancel.",
-        )
-
     elif data.startswith("voice:tts_sel:"):
-        voice_id = data.split(":", 2)[2]
-        tts_text = (await state.get_data()).get("tts_text", "")
-        if not tts_text:
-            await callback.message.edit_text("Сначала введи текст.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
-            return
-        try:
-            settings = await get_settings(uid)
-            msg = await callback.message.edit_text("Генерирую")
-        except Exception as e:
-            logger.error(f"TTS startup failed: {type(e).__name__}: {e}", exc_info=True)
-            await safe_send(
-                callback.bot.send_message,
-                chat_id=callback.message.chat.id,
-                text="Не удалось запустить TTS. Текст сохранён, выбери голос ещё раз.",
-            )
-            return
-        await _clear_voice_state(uid, state)
-        async def _tts_dots():
-            for dots in [".","..","..."]:
-                try: await msg.edit_text(f"Генерирую{dots}")
-                except Exception: break
-                await asyncio.sleep(0.4)
-        dots_task = asyncio.create_task(_tts_dots())
-        try:
-            audio = await asyncio.wait_for(
-                elevenlabs_tts(tts_text, voice_id, model=settings["tts_model"],
-                               stability=settings["stability"], similarity_boost=settings["similarity_boost"],
-                               style=settings["style"], speed=settings["speed"]),
-                timeout=90,
-            )
-        except asyncio.TimeoutError:
-            dots_task.cancel()
-            await msg.edit_text("TTS не ответил за 90 секунд. Попробуй ещё раз.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
-            return
-        except Exception as e:
-            dots_task.cancel()
-            await msg.edit_text("Не удалось озвучить текст.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
-            return
-        dots_task.cancel()
-        if audio:
-            await callback.message.reply_voice(BufferedInputFile(audio, "tts.mp3"), caption=f"Текст: {tts_text[:100]}", **_reply_kwargs(callback.message))
-            await msg.delete()
-        else:
-            await msg.edit_text("TTS не сработал. Попробуй ещё раз.", reply_markup=_main_menu_keyboard(), parse_mode="HTML")
-
+        await _handle_voice_tts_select(callback, state, uid, data.split(":", 2)[2])
     elif data == "voice:my":
-        voices = await get_voices(uid)
-        if not voices:
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Добавить голос", callback_data="voice:clone")],
-                [InlineKeyboardButton(text="Voice Design", callback_data="voice:design")],
-                [InlineKeyboardButton(text="Назад", callback_data="voice:main")],
-            ])
-            await callback.message.edit_text("<b>Мои голоса</b>\n\nУ тебя пока нет своих голосов. Вот что можно:\n\n<b>Добавить голос</b>: пришли ГС на 1-5 минут\n<b>Voice Design</b>: сгенерировать голос по описанию\n<b>Text-to-Speech</b>: встроенные голоса ElevenLabs", reply_markup=kb, parse_mode="HTML")
-        else:
-            buttons = []
-            for v in voices:
-                buttons.append([InlineKeyboardButton(text=f"{v['name']} ({v['tier']}, {v.get('duration_sec', 0) or 0:.0f}с)", callback_data=f"voice:voice_info:{v['voice_id']}")])
-            buttons.append([InlineKeyboardButton(text="Добавить голос", callback_data="voice:clone")])
-            buttons.append([InlineKeyboardButton(text="Voice Design", callback_data="voice:design")])
-            buttons.append([InlineKeyboardButton(text="Назад", callback_data="voice:main")])
-            await callback.message.edit_text("<b>Мои голоса:</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
-
+        await _handle_voice_my_list(callback, uid)
     elif data.startswith("voice:voice_info:"):
         assert owned_voice is not None
-        voice_id = owned_voice["voice_id"]
-        name = owned_voice["name"]
-        voice_data = await elevenlabs_get_voice(voice_id)
-        info = voice_data or {}
+        voice_id, name = owned_voice["voice_id"], owned_voice["name"]
+        info = (await elevenlabs_get_voice(voice_id)) or {}
         await callback.message.edit_text(
             f"<b>{escape_html(str(name))}</b>\nID: {escape_html(str(voice_id))}\nКатегория: {escape_html(str(info.get('category', '?')))}\n",
-            reply_markup=_voice_info_keyboard(voice_id),
-            parse_mode="HTML",
+            reply_markup=_voice_info_keyboard(voice_id), parse_mode="HTML",
         )
-
     elif data.startswith("voice:preview:"):
         voice_id = owned_voice["voice_id"]
-        settings = await get_settings(uid)
+        user_settings = await get_settings(uid)
         try:
-            audio = await elevenlabs_tts("Привет, я твой клонированный голос.", voice_id, model=settings["tts_model"])
-        except Exception as e:
-            await callback.message.edit_text(
-                "Не удалось создать превью.",
-                reply_markup=_voice_info_keyboard(voice_id),
-                parse_mode="HTML",
-            )
+            audio = await elevenlabs_tts("Привет, я твой клонированный голос.", voice_id, model=user_settings["tts_model"])
+        except Exception:
+            await callback.message.edit_text("Не удалось создать превью.", reply_markup=_voice_info_keyboard(voice_id), parse_mode="HTML")
             return
         if audio:
             await callback.message.reply_voice(BufferedInputFile(audio, "preview.mp3"), caption="Тестовая фраза", **_reply_kwargs(callback.message))
         else:
-            await callback.message.edit_text(
-                "ElevenLabs вернул пустое аудио. Повтори предпрослушивание.",
-                reply_markup=_voice_info_keyboard(voice_id),
-            )
-
+            await callback.message.edit_text("ElevenLabs вернул пустое аудио. Повтори предпрослушивание.", reply_markup=_voice_info_keyboard(voice_id))
     elif data.startswith("voice:delete_ask:"):
         assert owned_voice is not None
-        voice_id = owned_voice["voice_id"]
-        name = owned_voice["name"]
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        voice_id, name = owned_voice["voice_id"], owned_voice["name"]
+        kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Удалить навсегда", callback_data=f"voice:delete_confirm:{voice_id}")],
             [InlineKeyboardButton(text="Отмена", callback_data=f"voice:voice_info:{voice_id}")],
         ])
         await callback.message.edit_text(
             f"Удалить голос <b>{escape_html(str(name))}</b>? Это действие нельзя отменить.",
-            reply_markup=keyboard,
-            parse_mode="HTML",
+            reply_markup=kb, parse_mode="HTML",
         )
-
     elif data.startswith("voice:delete_confirm:"):
         assert owned_voice is not None
-        voice_id = owned_voice["voice_id"]
-        name = owned_voice["name"]
+        voice_id, name = owned_voice["voice_id"], owned_voice["name"]
         try:
             await elevenlabs_delete_voice(voice_id)
-        except Exception as e:
-            await callback.message.edit_text(
-                f"Не удалось удалить голос <b>{escape_html(str(name))}</b>.",
-                reply_markup=_voice_info_keyboard(voice_id),
-                parse_mode="HTML",
-            )
+        except Exception:
+            await callback.message.edit_text(f"Не удалось удалить голос <b>{escape_html(str(name))}</b>.", reply_markup=_voice_info_keyboard(voice_id), parse_mode="HTML")
             return
         try:
             deleted_db = await delete_voice(uid, voice_id)
-        except Exception as e:
+        except Exception:
             text = "Голос удалён из ElevenLabs, но локальная запись осталась."
         else:
             text = f"Голос <b>{escape_html(str(name))}</b> удалён." if deleted_db else f"Голос {escape_html(str(voice_id))} удалён из ElevenLabs; локальная запись уже отсутствовала."
         await callback.message.edit_text(
-            text,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="К голосам", callback_data="voice:my")]]),
-            parse_mode="HTML",
+            text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="К голосам", callback_data="voice:my")]]), parse_mode="HTML",
         )
-
-    elif data == "voice:clone":
-        await _enter_voice_flow(
-            callback, state, uid, VoiceState.waiting_for_audio,
-            "<b>Добавить голос</b>\nПришли голосовое сообщение 1-5 минут.\nДля PVC нужно 30+ мин (только Creator+).\nИли /cancel.",
-        )
-
-    elif data == "voice:design":
-        await _enter_voice_flow(
-            callback, state, uid, VoiceState.waiting_for_voice_design_prompt,
-            "<b>Voice Design</b>\nОпиши голос словами. Пример:\n«Глубокий мужской голос с хрипотцой».\nИли /cancel.",
-        )
-
-    elif data == "voice:music":
-        await _enter_voice_flow(callback, state, uid, VoiceState.waiting_for_music_prompt, "Опиши музыку: жанр, настроение, инструменты (до 30 секунд). Или /cancel.")
-
-    elif data == "voice:sfx":
-        await _enter_voice_flow(callback, state, uid, VoiceState.waiting_for_sfx_prompt, "Опиши звук: что происходит и как звучит (до 5 секунд). Или /cancel.")
-
-    elif data == "voice:iso":
-        await _enter_voice_flow(callback, state, uid, VoiceState.waiting_for_isolator_audio, "Пришли аудио (mp3/ogg/wav), уберу шум и фон. Или /cancel.")
-
-    elif data == "voice:stt":
-        await _enter_voice_flow(callback, state, uid, VoiceState.waiting_for_stt_audio, "Пришли голосовое или аудио, распознаю речь. Если спикеров несколько — разделю по голосам. Или /cancel.")
-
-    elif data == "voice:changer":
-        await _enter_voice_flow(
-            callback, state, uid, VoiceState.waiting_for_changer_audio,
-            "<b>Voice Changer</b>\nПришли аудио: песню или речь до 5 минут.\nЯ выделю голос и переозвучу его выбранным голосом.\n/cancel для отмены.",
-        )
-
-    elif data == "voice:change":
-        await _enter_voice_flow(
-            callback, state, uid, VoiceState.waiting_for_change_audio,
-            "<b>Сменить голос (речь)</b>\nПришли аудио с речью (без музыки).\nЯ переозвучу его выбранным голосом.\n/cancel для отмены.",
-        )
-
     elif data == "voice:settings":
         try:
-            settings = await get_settings(uid)
+            user_settings = await get_settings(uid)
         except Exception as e:
             await _show_voice_failure(callback, "Не удалось загрузить настройки", e)
             return
-        await callback.message.edit_text("<b>Настройки TTS:</b>", reply_markup=_settings_keyboard(settings), parse_mode="HTML")
-
+        await callback.message.edit_text("<b>Настройки TTS:</b>", reply_markup=_settings_keyboard(user_settings), parse_mode="HTML")
     elif data == "voice:set_model":
-        models = [
-            ("V4 (эмоции+теги)", "eleven_v4"),
-            ("V4 Turbo (быстрый)", "eleven_v4_turbo"),
-            ("V3 (эмоции+теги)", "eleven_v3"),
-            ("Flash (быстрый)", "eleven_flash_v2_5"),
-            ("Multilingual", "eleven_multilingual_v2"),
-        ]
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=label, callback_data=f"voice:set_model_val:{val}")] for label, val in models
+            [InlineKeyboardButton(text=_VOICE_MODEL_DESCRIPTIONS.get(mid, lbl), callback_data=f"voice:set_model_val:{mid}")]
+            for mid, lbl in _settings.voice.model_labels.items()
         ] + [[InlineKeyboardButton(text="Назад", callback_data="voice:settings")]])
         await callback.message.edit_text("Выбери модель:", reply_markup=kb, parse_mode="HTML")
-
     elif data.startswith("voice:set_model_val:"):
         value = data.split(":", 2)[2]
         try:
             await save_settings(uid, tts_model=value)
-            settings = await get_settings(uid)
+            user_settings = await get_settings(uid)
         except Exception as e:
             await _show_voice_failure(callback, "Не удалось сохранить модель", e)
             return
-        await callback.message.edit_text("Модель обновлена.", reply_markup=_settings_keyboard(settings), parse_mode="HTML")
-
+        await callback.message.edit_text("Модель обновлена.", reply_markup=_settings_keyboard(user_settings), parse_mode="HTML")
     elif data in ("voice:set_stability", "voice:set_similarity", "voice:set_style", "voice:set_speed"):
-        field_map = {"voice:set_stability":"stability","voice:set_similarity":"similarity_boost","voice:set_style":"style","voice:set_speed":"speed"}
-        field = field_map[data]
-        try:
-            settings = await get_settings(uid)
-        except Exception as e:
-            await _show_voice_failure(callback, "Не удалось загрузить настройки", e)
-            return
-        current = settings[field]
-        emoji_map = {}
-        emojis = emoji_map.get(field,{})
-        label_map = {"stability":"Стабильность","similarity_boost":"Похожесть","style":"Стиль","speed":"Скорость"}
-        vals = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2] if field == "speed" else [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
-        rows = []
-        for row_vals in (vals[:3], vals[3:]):
-            btns = []
-            for v in row_vals:
-                emoji = ""
-                for threshold, icon in sorted(emojis.items(), reverse=True):
-                    if v >= threshold: emoji = icon; break
-                check = "✓ " if abs(v - current) < 0.05 else ""
-                display = f"{int(v*100)}%" if field != "speed" else f"{v:.1f}x"
-                btns.append(InlineKeyboardButton(text=f"{check}{emoji} {display}" if emoji else f"{check}{display}", callback_data=f"voice:set_{field}_val:{v}"))
-            rows.append(btns)
-        rows.append([InlineKeyboardButton(text="Назад", callback_data="voice:settings")])
-        current_display = f"{current:.1f}x" if field == "speed" else f"{int(current*100)}%"
-        await callback.message.edit_text(f"<b>{label_map[field]}</b>\nТекущее: {current_display}", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
-
+        await _handle_voice_setting_picker(callback, uid, data)
     elif data.startswith("voice:set_") and "_val:" in data:
         field_str = data.removeprefix("voice:set_").split("_val:")[0]
         value = float(data.rsplit(":", 1)[1])
         try:
             await save_settings(uid, **{field_str: value})
-            settings = await get_settings(uid)
+            user_settings = await get_settings(uid)
         except Exception as e:
             await _show_voice_failure(callback, "Не удалось сохранить настройку", e)
             return
-        await callback.message.edit_text("Обновлено.", reply_markup=_settings_keyboard(settings), parse_mode="HTML")
+        await callback.message.edit_text("Обновлено.", reply_markup=_settings_keyboard(user_settings), parse_mode="HTML")
 
 # ── FSM handlers ────────────────────────────────────────────────────────────
 
@@ -778,18 +711,7 @@ async def process_stt(message: Message, state: FSMContext):
 
 # ── Voice Changer FSM ───────────────────────────────────────────────────────
 
-_CHANGER_AUDIO: dict[int, bytes] = {}
-
-def _voice_picker_keyboard(voices: list[dict], prefix: str = "vc") -> InlineKeyboardMarkup:
-    """Build keyboard to pick a target voice for voice changer."""
-    buttons = []
-    for v in voices[:30]:
-        buttons.append([InlineKeyboardButton(text=f"{v['name']}", callback_data=f"{prefix}:{v['voice_id']}")])
-    for name, voice_id in _VOICE_CHANGER_DEFAULTS:
-        if not any(voice["voice_id"] == voice_id for voice in voices):
-            buttons.append([InlineKeyboardButton(text=f"{name} (встр.)", callback_data=f"{prefix}:{voice_id}")])
-    buttons.append([InlineKeyboardButton(text="Отмена", callback_data="voice:cancel")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+_CHANGER_AUDIO: dict[int, bytes] = register_ttl_store(TTLDict(ttl=1800, max_size=50))
 
 
 
@@ -893,7 +815,8 @@ async def process_changer_voice_select(callback: types.CallbackQuery, state: FSM
         with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as file:
             file.write(changed_vocals)
             vocals_path = file.name
-        output_path = tempfile.mktemp(suffix='.mp3')
+        with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as out_f:
+            output_path = out_f.name
         try:
             from utils import run_ffmpeg
             await run_ffmpeg([
@@ -930,7 +853,7 @@ async def process_changer_voice_select(callback: types.CallbackQuery, state: FSM
 
 # ── Simple Voice Change (speech only, no MVSEP) ─────────────────────────────
 
-_CHANGE_AUDIO: dict[int, bytes] = {}
+_CHANGE_AUDIO: dict[int, bytes] = register_ttl_store(TTLDict(ttl=1800, max_size=50))
 
 
 @voice_router.message(VoiceState.waiting_for_change_audio)

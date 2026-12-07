@@ -20,23 +20,17 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from config import UPSCALE_MODEL_DIR
+from settings import settings as _settings
 
 logger = logging.getLogger(__name__)
 
 MODEL_DIR = Path(UPSCALE_MODEL_DIR)
-MODEL_FILES = {
-    "anime": "RealESRGAN_x4plus_anime_6B.pth",
-    "photo": "RealESRGAN_x2plus.pth",
-    "photo_fast": "realesr-general-x4v3.pth",
-}
-MODE_LABELS = {
-    "anime": "Аниме",
-    "photo": "Реалистичное фото",
-}
-MAX_INPUT_SIDE = 2048
-OUTPUT_SCALE = 2
-TILE_SIZE = 512
-TILE_OVERLAP = 32
+MODEL_FILES = dict(_settings.upscale.model_files)
+MODE_LABELS = dict(_settings.upscale.mode_labels)
+MAX_INPUT_SIDE = _settings.upscale.max_input_side
+OUTPUT_SCALE = _settings.upscale.output_scale
+TILE_SIZE = _settings.upscale.tile_size
+TILE_OVERLAP = _settings.upscale.tile_overlap
 _TORCH_THREADS = max(1, len(os.sched_getaffinity(0)) or os.cpu_count() or 1)
 _INFER_LOCK = threading.Lock()
 _MODELS: dict = {}

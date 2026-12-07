@@ -1,4 +1,5 @@
 import asyncio
+from utils import http_session
 import logging
 import time
 import aiohttp
@@ -138,7 +139,7 @@ async def fetch_replicate_image_models() -> list:
     try:
         url = REPLICATE_COLLECTIONS_URL
         headers = {'Authorization': f'Bearer {keys[0]}'}
-        async with aiohttp.ClientSession() as session:
+        async with http_session() as session:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status == 200:
                     data = await resp.json()
@@ -183,7 +184,7 @@ async def generate_image_with_replicate(
         if state_data:
             state_data['status'] = f'Пробую ключ {idx+1}/{len(keys)} (Replicate)'
         headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json', 'Prefer': f'wait={REPLICATE_PREFER_WAIT}'}
-        async with aiohttp.ClientSession() as session:
+        async with http_session() as session:
             try:
                 async with session.post(f'{REPLICATE_BASE_URL}/predictions', json={'version': version, 'input': model_input}, headers=headers, timeout=aiohttp.ClientTimeout(total=REPLICATE_API_TIMEOUT)) as resp:
                     if resp.status not in (200, 201, 202):

@@ -20,8 +20,8 @@ from services.suno_service import (
     SUNO_VOICE_LANGUAGES,
 )
 
-_MODEL_CYCLE = ('V6', 'V6_WILD', 'V6_MINI')
-_MODEL_LABELS = {'V6': 'V6', 'V6_WILD': 'V6 Wild', 'V6_MINI': 'V6 Mini'}
+_MODEL_CYCLE = tuple(m['id'] for m in SUNO_MODELS.values())
+_MODEL_LABELS = {m['id']: m['label'].removeprefix('Suno ').strip() for m in SUNO_MODELS.values()}
 _SKILL_MAP = dict(SUNO_SINGER_SKILLS)
 _LANG_MAP = dict(SUNO_VOICE_LANGUAGES)
 

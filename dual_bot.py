@@ -1,4 +1,5 @@
 import asyncio
+from utils import http_session
 import random
 import re
 import logging
@@ -139,7 +140,7 @@ async def _search_web(query: str) -> str:
     for key in await load_firecrawl_keys():
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         try:
-            async with aiohttp.ClientSession() as session:
+            async with http_session() as session:
                 async with session.post(url, json=payload, headers=headers, timeout=12) as resp:
                     if resp.status == 200:
                         data = await resp.json()

@@ -4,8 +4,9 @@ Logging filter that masks API keys and bot tokens before they're written to logs
 Covers: Gemini, OpenAI/DeepSeek/OpenRouter, ElevenLabs, Replicate, Firecrawl,
 Groq, NVIDIA, Figma, Telegram bot tokens, and auth headers.
 """
-import re
 import logging
+import re
+import sys
 
 _KEY_PATTERNS: list[tuple[str, str]] = [
     (r'AIza[0-9A-Za-z_-]{20,}',                 'AIzaSy...'),
@@ -40,6 +41,11 @@ class APIKeyMaskingFilter(logging.Filter):
     """Filter that redacts API key material from log records."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = mask_secrets(record.getMessage())
-        record.args = ()  # prevent formatting with original args
+        if sys.meta_path is None:
+            return True
+        try:
+            record.msg = mask_secrets(record.getMessage())
+            record.args = ()  # prevent formatting with original args
+        except Exception:
+            pass
         return True

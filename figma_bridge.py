@@ -74,4 +74,8 @@ async def start_bridge(host: str = FIGMA_BRIDGE_HOST, port: int = FIGMA_BRIDGE_P
     site = web.TCPSite(runner, host, port)
     await site.start()
     logger.info(f'figma_bridge: listening on {host}:{port}')
-    await asyncio.Event().wait()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        logger.info('figma_bridge: stopped cleanly')

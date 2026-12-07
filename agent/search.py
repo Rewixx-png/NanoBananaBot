@@ -1,6 +1,7 @@
 """Web search, scraping, image URL discovery, and download helpers."""
 
 import asyncio
+from utils import http_session
 import logging
 import re
 from typing import Optional
@@ -58,7 +59,7 @@ async def _fc_search(query: str) -> str:
     for key in keys:
         hdrs = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         try:
-            async with aiohttp.ClientSession() as s:
+            async with http_session() as s:
                 async with s.post(
                     FIRECRAWL_SEARCH_URL,
                     json={"query": query[:500], "limit": AGENT_SEARCH_MAX_RESULTS,
@@ -95,7 +96,7 @@ async def _fc_scrape(url: str) -> str:
     # Primary: Jina Reader (free, no key, handles JS-rendered pages)
     jina_url = f"{JINA_READER_BASE_URL}/{url}"
     try:
-        async with aiohttp.ClientSession() as s:
+        async with http_session() as s:
             async with s.get(
                 jina_url,
                 headers={"Accept": "text/plain", "X-Return-Format": "markdown",
@@ -114,7 +115,7 @@ async def _fc_scrape(url: str) -> str:
     keys = await load_firecrawl_keys()
     for key in keys:
         try:
-            async with aiohttp.ClientSession() as s:
+            async with http_session() as s:
                 async with s.post(
                     FIRECRAWL_SCRAPE_URL,
                     json={"url": url, "formats": ["markdown"], "onlyMainContent": True},
@@ -162,7 +163,7 @@ async def _search_image_urls(query: str) -> list[str]:
             for key in fc_keys:
                 headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
                 try:
-                    async with aiohttp.ClientSession() as s:
+                    async with http_session() as s:
                         async with s.post(
                             FIRECRAWL_SEARCH_URL,
                             json=payload, headers=headers,
@@ -206,7 +207,7 @@ async def _search_image_urls(query: str) -> list[str]:
 async def _download_bytes(url: str, max_bytes: int = _TG_MAX_BYTES) -> Optional[bytes]:
     current_url = url
     try:
-        async with aiohttp.ClientSession() as s:
+        async with http_session() as s:
             for _ in range(4):
                 if not is_safe_url(current_url):
                     return None

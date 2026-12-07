@@ -14,13 +14,12 @@ from typing import Optional
 from aiogram import Router, F, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     BufferedInputFile,
     InlineKeyboardMarkup,
 )
 
-from config import SUNO_LYRICS_MAX_CHARS
+from config import MUSIC_COOLDOWN_SECONDS, SUNO_LYRICS_MAX_CHARS
 from handlers.common import (
     safe_send,
     _track_user,
@@ -48,62 +47,77 @@ from handlers.music_ui import (
     music_provider_text,
     music_error_text,
     suno_cancel_keyboard as _suno_cancel_keyboard,
-    suno_meta_keyboard as _suno_meta_keyboard,
-    suno_meta_text,
     suno_progress_text,
     tg_icon,
-    track_tags_keyboard,
     ui_button,
     _cut,
-    _fmt_duration,
 )
-from services.audio_metadata import embed_audio_metadata
 from services.music_service import generate_music, MUSIC_MODELS
 from services.suno_service import SUNO_MODELS, generate_suno
-from state import pending_suno_configs, pending_lyria_configs
-from database.suno import get_suno_personas, get_suno_voices, save_suno_track
+from state import TTLDict, pending_suno_configs, pending_lyria_configs, register_ttl_store
 from handlers.music_studio import (
-    _studio_awaiting,
     drop_studio_user_state,
     music_studio_router,
 )
-from handlers.music_studio_ui import (
-    suno_refs_keyboard,
-    suno_refs_text,
-    track_compact_keyboard,
+from handlers.music_meta import (  # noqa: F401
+    SunoMetaState,
+    _META_NEXT,
+    _META_PROMPTS,
+    _META_STATES,
+    _ask_suno_meta,
+    _cancel_suno_meta,
+    _edit_suno_meta_message,
+    _expire_suno_meta,
+    _meta_value,
+    _send_suno_result,
+    _split_meta_values,
+    _suno_meta_input,
+    music_meta_router,
+    music_suno_meta_callback,
+    suno_meta_author_input,
+    suno_meta_lyrics_input,
+    suno_meta_title_input,
 )
-from services.suno_service import boost_music_style
+from handlers.music_suno_extras import (  # noqa: F401
+    _suno_lyrics_guard,
+    music_lyrics_back_callback,
+    music_lyrics_clear_callback,
+    music_lyrics_done_callback,
+    music_suno_boost_callback,
+    music_suno_extras_router,
+    music_suno_persona_callback,
+    music_suno_ref_add_callback,
+    music_suno_ref_clear_callback,
+    music_suno_refs_callback,
+    music_suno_set_persona_callback,
+)
 
 
 logger = logging.getLogger(__name__)
 
 music_router = Router()
 music_router.include_router(music_studio_router)
+music_router.include_router(music_meta_router)
+music_router.include_router(music_suno_extras_router)
 
 # Cooldown (per-user, 20 seconds)
-_cooldowns: dict[int, float] = {}
-_COOLDOWN = 20
+_cooldowns: dict[int, float] = register_ttl_store(TTLDict(ttl=3600, max_size=2000))
+_COOLDOWN = MUSIC_COOLDOWN_SECONDS
 
 # Root request: request_id -> {chat_id, user_id, prompt, message_thread_id, msg_id}
-_pending_music: dict[str, dict] = {}
+_pending_music: dict[str, dict] = register_ttl_store(TTLDict(ttl=3600, max_size=500))
 
 # Users typing a field value: (chat_id, user_id) -> {request_id, field, msg_id}
-_suno_awaiting_input: dict[tuple[int, int], dict] = {}
-_lyria_awaiting_input: dict[tuple[int, int], dict] = {}
+_suno_awaiting_input: dict[tuple[int, int], dict] = register_ttl_store(TTLDict(ttl=1800, max_size=500))
+_lyria_awaiting_input: dict[tuple[int, int], dict] = register_ttl_store(TTLDict(ttl=1800, max_size=500))
 # Users typing the song idea after a bare /music, before a request exists.
-_music_awaiting_idea: dict[tuple[int, int], dict] = {}
+_music_awaiting_idea: dict[tuple[int, int], dict] = register_ttl_store(TTLDict(ttl=1800, max_size=500))
 
 # Active Suno polls: request_id -> {event: asyncio.Event, user_id: int}
 _suno_running: dict[str, dict] = {}
 
 # Generated tracks waiting for the user to confirm metadata.
-_suno_meta: dict[str, dict] = {}
-
-
-class SunoMetaState(StatesGroup):
-    title = State()
-    author = State()
-    lyrics = State()
+_suno_meta: dict[str, dict] = register_ttl_store(TTLDict(ttl=7200, max_size=200))
 
 
 PROVIDERS = {
@@ -145,161 +159,7 @@ def _drop_user_state(uid: int) -> None:
     drop_studio_user_state(uid)
 
 
-def _reply_kwargs(thread_id) -> dict:
-    return {'message_thread_id': thread_id} if thread_id else {}
-
-
-_META_PROMPTS = {
-    'title': (
-        f"{tg_icon('pencil', '✎')} <b>Название трека</b>\n\n"
-        'Пришли новое название.\n'
-        'Одно — для обоих вариантов, два через <code>|</code> — раздельно.\n'
-        '<i>/cancel — отменить</i>'
-    ),
-    'author': (
-        f"{tg_icon('pencil', '✎')} <b>Имя автора</b>\n\n"
-        'Пришли имя исполнителя.\n'
-        'Одно — для обоих вариантов, два через <code>|</code> — раздельно.\n'
-        '<i>/cancel — отменить</i>'
-    ),
-    'lyrics': (
-        f"{tg_icon('pencil', '✎')} <b>Текст песни (теги USLT)</b>\n\n"
-        'Пришли текст одним сообщением — запишется прямо в ID3-метаданные MP3.\n'
-        '<i>/cancel — отменить</i>'
-    ),
-}
-_META_STATES = {
-    'title': SunoMetaState.title,
-    'author': SunoMetaState.author,
-    'lyrics': SunoMetaState.lyrics,
-}
-_META_NEXT = {'title': 'author', 'author': 'lyrics', 'lyrics': None}
-
-
-def _split_meta_values(text: str, limit: int = 64) -> list[str]:
-    values = [part.strip() for part in (text or '').split('|') if part.strip()]
-    return [value[:limit] for value in values[:2]]
-
-
-def _meta_value(values: list[str] | None, idx: int, fallback: str) -> str:
-    if not values:
-        return fallback
-    return values[0] if len(values) == 1 else values[min(idx, len(values) - 1)]
-
-
-async def _edit_suno_meta_message(bot, meta: dict, text: str, keyboard=None) -> None:
-    try:
-        await bot.edit_message_text(
-            chat_id=meta['chat_id'], message_id=meta.get('msg_id'),
-            text=text, reply_markup=keyboard, parse_mode='HTML',
-        )
-    except Exception:
-        sent = await safe_send(
-            bot.send_message, chat_id=meta['chat_id'], text=text,
-            reply_markup=keyboard, parse_mode='HTML',
-            **_reply_kwargs(meta.get('thread_id')),
-        )
-        if sent:
-            meta['msg_id'] = sent.message_id
-
-
-async def _ask_suno_meta(bot, meta: dict, field: str) -> None:
-    meta['stage'] = field
-    await _edit_suno_meta_message(
-        bot, meta, suno_meta_text(meta, field),
-        _suno_meta_keyboard(meta['request_id'], field),
-    )
-
-
-async def _send_suno_result(bot, meta: dict, state: FSMContext) -> None:
-    """Send the two tracks and lyrics only after the metadata wizard."""
-    _suno_meta.pop(meta['request_id'], None)
-    await state.clear()
-    try:
-        await bot.delete_message(chat_id=meta['chat_id'], message_id=meta.get('msg_id'))
-    except Exception:
-        pass
-
-    reply_kwargs = _reply_kwargs(meta.get('thread_id'))
-    titles = meta.get('titles')
-    authors = meta.get('authors')
-    lyrics_override = meta.get('lyrics')
-    sent_lyrics: set[str] = set()
-
-    for idx, track in enumerate(meta['tracks'], 1):
-        title = _meta_value(titles, idx - 1, track.get('title') or f'Suno {idx}')
-        performer = _meta_value(authors, idx - 1, 'Suno')
-        lyrics = lyrics_override if lyrics_override is not None else (track.get('prompt') or '').strip()
-        tagged_audio = embed_audio_metadata(
-            track['audio'],
-            title=title,
-            artist=performer,
-            lyrics=lyrics,
-        )
-        if tagged_audio is not track['audio']:
-            logger.info(f"Suno track {idx}: ID3 title/artist/lyrics embedded")
-
-        parts = [f"<b>{escape(title)}</b>"]
-        meta_parts = []
-        if track.get('duration'):
-            meta_parts.append(f"<code>{_fmt_duration(int(float(track['duration'])))}</code>")
-        meta_parts.append(escape(str(meta.get('label') or 'Suno')))
-        parts.append(' · '.join(meta_parts))
-        if track.get('tags'):
-            parts.append(f"<i>{escape(_cut(str(track['tags']), 220))}</i>")
-
-        track_db_id = None
-        if track.get('task_id') and track.get('id'):
-            try:
-                track_db_id = await save_suno_track(
-                    meta['user_id'], meta['chat_id'],
-                    str(track['task_id']), str(track['id']),
-                    title=title, tags=str(track.get('tags') or ''),
-                    duration=float(track.get('duration') or 0),
-                    model=str(meta.get('model_id') or 'V6'),
-                    prompt=lyrics, audio_url=str(track.get('audio_url') or ''),
-                )
-            except Exception as db_err:
-                logger.warning(f"Suno track DB save failed: {db_err}")
-
-        kwargs = {}
-        if track.get('cover'):
-            kwargs['thumbnail'] = BufferedInputFile(track['cover'], filename='cover.jpg')
-        tags_kb = track_compact_keyboard(track_db_id, track.get('tags', '')) if track_db_id else track_tags_keyboard(track.get('tags', ''))
-        if tags_kb:
-            kwargs['reply_markup'] = tags_kb
-        try:
-            await safe_send(
-                bot.send_audio,
-                chat_id=meta['chat_id'],
-                audio=BufferedInputFile(tagged_audio, filename=f"suno_{meta['request_id']}_{idx}.mp3"),
-                caption='\n'.join(parts)[:1020],
-                title=title[:64],
-                performer=performer[:64],
-                parse_mode='HTML',
-                **kwargs,
-                **reply_kwargs,
-            )
-        except Exception as e:
-            logger.warning(f"Suno track {idx} send failed: {type(e).__name__}: {e}")
-            await safe_send(bot.send_message, chat_id=meta['chat_id'],
-                            text=f'Не удалось отправить трек {idx}.', **reply_kwargs)
-
-        if lyrics and lyrics not in sent_lyrics:
-            lyrics_title = titles[0] if titles else (track.get('title') or f'Suno {idx}')
-            await _send_lyrics(bot, meta['chat_id'], meta.get('thread_id'), lyrics_title, lyrics)
-            sent_lyrics.add(lyrics)
-
-
-async def _cancel_suno_meta(message: types.Message, state: FSMContext, meta: dict) -> None:
-    _suno_meta.pop(meta['request_id'], None)
-    await state.clear()
-    await _edit_suno_meta_message(message.bot, meta, 'Изменение метаданных отменено.')
-
-
-async def _expire_suno_meta(request_id: str, seconds: int = 1800) -> None:
-    await asyncio.sleep(seconds)
-    _suno_meta.pop(request_id, None)
+from handlers.tg_send import edit_or_send as _shared_edit_or_send, reply_kwargs_for_thread as _reply_kwargs
 
 
 async def _show_provider_screen(bot, request_id: str, uid: int) -> None:
@@ -574,14 +434,9 @@ async def _restore_model_screen(bot, request_id: str, provider: str) -> None:
 
 
 async def _edit_or_send(bot, d: dict, request_id: str, text: str, keyboard) -> None:
-    try:
-        await bot.edit_message_text(chat_id=d['chat_id'], message_id=d.get('msg_id'),
-                                    text=text, reply_markup=keyboard, parse_mode='HTML')
-    except Exception:
-        sent = await safe_send(bot.send_message, chat_id=d['chat_id'], text=text,
-                               reply_markup=keyboard, parse_mode='HTML')
-        if sent:
-            d['msg_id'] = sent.message_id
+    new_id = await _shared_edit_or_send(bot, d['chat_id'], d.get('msg_id'), text, keyboard)
+    if new_id:
+        d['msg_id'] = new_id
 
 
 def _render_settings(provider: str, request_id: str):
@@ -792,185 +647,6 @@ async def music_suno_quick_callback(callback: types.CallbackQuery):
                         _suno_quick_text(request_id), _suno_quick_keyboard(request_id))
 
 
-
-@music_router.callback_query(F.data.startswith("sunoboost:"))
-async def music_suno_boost_callback(callback: types.CallbackQuery):
-    """Boost the current Suno style via POST /api/v1/style/generate."""
-    request_id = callback.data.split(':', 1)[1]
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        await callback.answer("Запрос устарел. Открой /music заново.", show_alert=True)
-        return
-    base = (d['cfg'].get('style') or d.get('prompt') or '').strip()
-    if not base:
-        await callback.answer("Сначала задай стиль или идею.", show_alert=True)
-        return
-    await callback.answer("Усиливаю стиль…")
-    data, err = await boost_music_style(base)
-    if err or not data or not (data.get('result') or '').strip():
-        await callback.answer(f"Ошибка: {str(err or 'пусто')[:140]}", show_alert=True)
-        return
-    d['cfg']['style'] = str(data['result']).strip()[:1000]
-    text, kb = _render_settings('suno', request_id)
-    await _edit_or_send(callback.message.bot, d, request_id, text, kb)
-
-
-@music_router.callback_query(F.data.startswith("sunopersona:"))
-async def music_suno_persona_callback(callback: types.CallbackQuery):
-    """Pick a saved style Persona or custom Suno Voice for this generation."""
-    request_id = callback.data.split(':', 1)[1]
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        await callback.answer("Запрос устарел.", show_alert=True)
-        return
-    await callback.answer()
-    personas = await get_suno_personas(d['user_id'])
-    voices = await get_suno_voices(d['user_id'])
-    rows = []
-    if d['cfg'].get('persona_id'):
-        rows.append([ui_button("Убрать персону / голос", callback_data=f"sunosetp:{request_id}:clear", style="danger")])
-    for v in voices[:6]:
-        rows.append([ui_button(f"Голос · {_cut(v['name'], 26)}", callback_data=f"sunosetp:{request_id}:v:{v['id']}")])
-    for p in personas[:6]:
-        rows.append([ui_button(f"Персона · {_cut(p['name'], 26)}", callback_data=f"sunosetp:{request_id}:p:{p['id']}")])
-    rows.append([ui_button("← Все настройки", callback_data=f"sunoall:{request_id}")])
-    msg = (
-        f"{tg_icon('microphone', '🎙')} <b>Выбор персоны или голоса</b>\n\nВыбери профиль:"
-        if (personas or voices) else
-        f"{tg_icon('microphone', '🎙')} <b>Персоны и голоса</b>\n\nПока пусто. Создай персону из готового трека или обучи голос в «Suno Студия»."
-    )
-    await _edit_or_send(callback.message.bot, d, request_id, msg, InlineKeyboardMarkup(inline_keyboard=rows))
-
-
-@music_router.callback_query(F.data.startswith("sunosetp:"))
-async def music_suno_set_persona_callback(callback: types.CallbackQuery):
-    parts = callback.data.split(':', 4)
-    request_id = parts[1]
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        await callback.answer("Запрос устарел.", show_alert=True)
-        return
-    kind = parts[2]
-    if kind == 'clear':
-        d['cfg'].pop('persona_id', None)
-        d['cfg'].pop('persona_model', None)
-        d['cfg'].pop('persona_label', None)
-    elif kind == 'v' and len(parts) >= 4:
-        voices = await get_suno_voices(d['user_id'])
-        v = next((x for x in voices if str(x['id']) == parts[3]), None)
-        if v:
-            d['cfg']['persona_id'] = v['voice_id']
-            d['cfg']['persona_model'] = 'voice_persona'
-            d['cfg']['persona_label'] = f"Голос: {v['name']}"
-    elif kind == 'p' and len(parts) >= 4:
-        personas = await get_suno_personas(d['user_id'])
-        p = next((x for x in personas if str(x['id']) == parts[3]), None)
-        if p:
-            d['cfg']['persona_id'] = p['persona_id']
-            d['cfg']['persona_model'] = 'style_persona'
-            d['cfg']['persona_label'] = f"Персона: {p['name']}"
-    await callback.answer()
-    d['view'] = 'all'
-    text, kb = _render_settings('suno', request_id)
-    await _edit_or_send(callback.message.bot, d, request_id, text, kb)
-
-
-@music_router.callback_query(F.data.startswith("sunorefs:"))
-async def music_suno_refs_callback(callback: types.CallbackQuery):
-    request_id = callback.data.split(':', 1)[1]
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        await callback.answer("Запрос устарел.", show_alert=True)
-        return
-    _studio_awaiting.pop((d['chat_id'], d['user_id']), None)
-    await callback.answer()
-    await _edit_or_send(callback.message.bot, d, request_id, suno_refs_text(request_id, d), suno_refs_keyboard(request_id, d))
-
-
-@music_router.callback_query(F.data.startswith("sunoref:"))
-async def music_suno_ref_add_callback(callback: types.CallbackQuery):
-    _, request_id, ref_kind = callback.data.split(':', 2)
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        await callback.answer("Запрос устарел.", show_alert=True)
-        return
-    await callback.answer()
-    _studio_awaiting[(d['chat_id'], d['user_id'])] = {
-        'mode': 'suno_ref_upload', 'request_id': request_id, 'ref_kind': ref_kind,
-        'msg_id': d.get('msg_id'), 'thread_id': d.get('message_thread_id'),
-    }
-    hints = {
-        'image': "Пришли фото (jpeg/png/webp/bmp, до 10 МБ) или прямую ссылку.",
-        'video': "Пришли видео (mp4/mov/webm, до 100 МБ, до 241 сек) или ссылку.",
-        'audio': "Пришли аудио/голосовое (6 сек – 30 мин) или ссылку.",
-        'midi': "Пришли MIDI-файл (.mid/.midi, до 256 КБ) или ссылку.",
-    }
-    kb = InlineKeyboardMarkup(inline_keyboard=[[ui_button("← Референсы", callback_data=f"sunorefs:{request_id}")]])
-    await _edit_or_send(callback.message.bot, d, request_id, f"{tg_icon('attachment', '📎')} <b>Референс ({ref_kind})</b>\n\n{hints.get(ref_kind, 'Пришли файл:')}", kb)
-
-
-@music_router.callback_query(F.data.startswith("sunorefclear:"))
-async def music_suno_ref_clear_callback(callback: types.CallbackQuery):
-    request_id = callback.data.split(':', 1)[1]
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        await callback.answer("Запрос устарел.", show_alert=True)
-        return
-    for k in ('image_urls', 'video_urls', 'audio_urls', 'midi_urls'):
-        d['cfg'].pop(k, None)
-    d['cfg']['custom_mode'] = '1'
-    await callback.answer("Референсы очищены")
-    await _edit_or_send(callback.message.bot, d, request_id, suno_refs_text(request_id, d), suno_refs_keyboard(request_id, d))
-
-def _suno_lyrics_guard(callback: types.CallbackQuery):
-    request_id = callback.data.split(':', 1)[1]
-    d = pending_suno_configs.get(request_id)
-    if not d or callback.from_user.id != d['user_id']:
-        return None, None, None
-    wait = _suno_awaiting_input.get((d['chat_id'], d['user_id']))
-    if not wait or not wait.get('multi'):
-        return None, None, None
-    return request_id, d, wait
-
-
-@music_router.callback_query(F.data.startswith("sunolyrdone:"))
-async def music_lyrics_done_callback(callback: types.CallbackQuery):
-    request_id, d, wait = _suno_lyrics_guard(callback)
-    if not d:
-        await callback.answer("Запрос устарел. Открой /music заново.", show_alert=True)
-        return
-    text = (wait.get('buffer') or '').strip()
-    d['cfg']['lyrics'] = text
-    _suno_awaiting_input.pop((d['chat_id'], d['user_id']), None)
-    await callback.answer("Текст сохранён." if text else "Текст удалён.")
-    render, keyboard = _render_settings('suno', request_id)
-    await _edit_or_send(callback.message.bot, d, request_id, render, keyboard)
-
-
-@music_router.callback_query(F.data.startswith("sunolyrclear:"))
-async def music_lyrics_clear_callback(callback: types.CallbackQuery):
-    request_id, d, wait = _suno_lyrics_guard(callback)
-    if not d:
-        await callback.answer("Запрос устарел. Открой /music заново.", show_alert=True)
-        return
-    wait['buffer'] = ''
-    await callback.answer("Буфер очищен")
-    await _edit_or_send(callback.message.bot, d, request_id,
-                        _lyrics_collect_text(''), _lyrics_collect_keyboard(request_id, False))
-
-
-@music_router.callback_query(F.data.startswith("sunolyrback:"))
-async def music_lyrics_back_callback(callback: types.CallbackQuery):
-    request_id, d, wait = _suno_lyrics_guard(callback)
-    if not d:
-        await callback.answer("Запрос устарел. Открой /music заново.", show_alert=True)
-        return
-    _suno_awaiting_input.pop((d['chat_id'], d['user_id']), None)
-    await callback.answer()
-    render, keyboard = _render_settings('suno', request_id)
-    await _edit_or_send(callback.message.bot, d, request_id, render, keyboard)
-
-
 def _cooldown_remaining(uid: int) -> int:
     now = asyncio.get_event_loop().time()
     if uid in _cooldowns and now - _cooldowns[uid] < _COOLDOWN:
@@ -995,90 +671,6 @@ async def music_suno_stop_callback(callback: types.CallbackQuery):
         await callback.message.edit_text("Останавливаю Suno…", reply_markup=None)
     except Exception:
         pass
-
-
-async def _suno_meta_input(message: types.Message, state: FSMContext, field: str) -> None:
-    data = await state.get_data()
-    meta = _suno_meta.get(data.get('suno_meta_id'))
-    if not meta or meta.get('user_id') != message.from_user.id:
-        await state.clear()
-        await message.reply('Запрос на изменение метаданных устарел.')
-        return
-    text = (message.text or '').strip()
-    if text.lower() == '/cancel':
-        await _cancel_suno_meta(message, state, meta)
-        return
-    if field in ('title', 'author'):
-        values = _split_meta_values(text)
-        if not values:
-            await _edit_suno_meta_message(message.bot, meta, _META_PROMPTS[field])
-            return
-        meta['titles' if field == 'title' else 'authors'] = values
-        await state.clear()
-        await _ask_suno_meta(message.bot, meta, _META_NEXT[field])
-        return
-    if not text:
-        await _edit_suno_meta_message(message.bot, meta, _META_PROMPTS[field])
-        return
-    if len(text) > SUNO_LYRICS_MAX_CHARS:
-        await _edit_suno_meta_message(
-            message.bot, meta,
-            f'Текст слишком длинный: максимум {SUNO_LYRICS_MAX_CHARS} символов.',
-        )
-        return
-    meta['lyrics'] = text
-    await _send_suno_result(message.bot, meta, state)
-
-
-@music_router.message(SunoMetaState.title)
-async def suno_meta_title_input(message: types.Message, state: FSMContext):
-    await _suno_meta_input(message, state, 'title')
-
-
-@music_router.message(SunoMetaState.author)
-async def suno_meta_author_input(message: types.Message, state: FSMContext):
-    await _suno_meta_input(message, state, 'author')
-
-
-@music_router.message(SunoMetaState.lyrics)
-async def suno_meta_lyrics_input(message: types.Message, state: FSMContext):
-    await _suno_meta_input(message, state, 'lyrics')
-
-
-@music_router.callback_query(F.data.startswith("sunometa:"))
-async def music_suno_meta_callback(callback: types.CallbackQuery, state: FSMContext):
-    parts = callback.data.split(':', 3)
-    if len(parts) != 4:
-        await callback.answer('Некорректная кнопка.', show_alert=True)
-        return
-    _, request_id, field, action = parts
-    meta = _suno_meta.get(request_id)
-    if not meta or meta.get('user_id') != callback.from_user.id:
-        await callback.answer('Запрос устарел.', show_alert=True)
-        return
-    if field not in _META_STATES or meta.get('stage') != field:
-        await callback.answer('Этот шаг уже пройден.', show_alert=True)
-        return
-    if action not in ('edit', 'keep', 'skip'):
-        await callback.answer('Некорректная кнопка.', show_alert=True)
-        return
-    await callback.answer()
-    if action == 'skip':
-        await _send_suno_result(callback.message.bot, meta, state)
-        return
-    if action == 'edit':
-        await state.set_state(_META_STATES[field])
-        await state.update_data(suno_meta_id=request_id)
-        await _edit_suno_meta_message(callback.message.bot, meta, _META_PROMPTS[field])
-        return
-    if field == 'title':
-        meta['titles'] = None
-        await _ask_suno_meta(callback.message.bot, meta, 'author')
-    elif field == 'author':
-        meta['authors'] = None
-        await _ask_suno_meta(callback.message.bot, meta, 'lyrics')
-    else:
-        await _send_suno_result(callback.message.bot, meta, state)
 
 
 async def _show_music_error(

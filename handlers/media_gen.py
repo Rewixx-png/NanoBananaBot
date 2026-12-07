@@ -20,6 +20,8 @@ from config import (
     DAILY_GEN_LIMIT,
 )
 from state import (
+    TTLDict,
+    register_ttl_store,
     pending_media_groups,
     pending_image_requests,
     pending_prompt_requests,
@@ -56,105 +58,17 @@ from handlers.admin import _check_daily_limit
 logger = logging.getLogger(__name__)
 media_router = Router()
 
-PROVIDER_MODELS: dict = {
-    'gemini': [
-        ('Flash 3.1 Image', 'g31flash'),
-        ('Flash Lite Image (быстро)', 'g31flashlite'),
-        ('Flash 2.0 Image (legacy)', 'g20flash'),
-    ],
-    'gpt': [],  # populated dynamically by refresh_models() via OpenAI API
-    'flux': [('FLUX Schnell (быстро)', 'schnell'), ('FLUX Dev (качество)', 'fluxdev'), ('FLUX Klein 4B', 'klein')],
-    'nsfw': [
-        ('Recraft V3 (Дизайн)', 'recraft3'),
-        ('FLUX.1 Dev (Реализм)', 'fluxdevr'),
-        ('FLUX.1 Schnell (Быстро)', 'fluxschnellr'),
-        ('WAI Illustrious v12 ', 'wai12'),
-        ('WAI Illustrious v11 ', 'wai11'),
-        ('NSFW FLUX Dev ', 'nsfwflux')
-    ]
-}
-
-MODEL_TO_REAL: dict = {
-    'g31flash': ('gemini', 'gemini-3.1-flash-image-preview'),
-    'g31flashlite': ('gemini', 'gemini-3.1-flash-lite-image-preview'),
-    'g20flash': ('gemini', 'gemini-2.0-flash-preview-image-generation'),
-    'schnell': ('flux', 'black-forest-labs/flux.1-schnell'),
-    'fluxdev': ('flux', 'black-forest-labs/flux.1-dev'),
-    'klein': ('flux', 'black-forest-labs/flux_2-klein-4b'),
-    'recraft3': ('nsfw', 'recraft-ai/recraft-v3'),
-    'fluxdevr': ('nsfw', 'black-forest-labs/flux-dev'),
-    'fluxschnellr': ('nsfw', 'black-forest-labs/flux-schnell'),
-    'wai12': ('nsfw', 'aisha-ai-official/wai-nsfw-illustrious-v12'),
-    'wai11': ('nsfw', 'aisha-ai-official/wai-nsfw-illustrious-v11'),
-    'nsfwflux': ('nsfw', 'aisha-ai-official/nsfw-flux-dev')
-}
-
-VEO_MODELS: dict = {
-    # Fallback only — refresh_models() replaces all veo*/omni* keys with the
-    # live list. Keep these pointed at models that still exist.
-    'veo2': ('Veo 3.1', 'veo-3.1-generate-preview'),
-    'veo1': ('Veo 3.1 Fast', 'veo-3.1-fast-generate-preview'),
-    'veo3': ('Veo 3.1 Lite', 'veo-3.1-lite-generate-preview'),
-    'omni1': ('Omni Flash 1.1', 'gemini-omni-1.1-flash'),
-    'omni0': ('Omni Flash (preview)', 'gemini-omni-flash-preview'),
-}
+from services.model_registry import (
+    MODEL_TO_REAL,
+    PROVIDER_MODELS,
+    REPLICATE_MENU_LIMIT,
+    TTS_MODELS,
+    VEO_MODELS,
+    refresh_models,
+)
 
 VIDEO_COOLDOWN = VIDEO_COOLDOWN_SECONDS
-
-# Telegram allows at most 100 buttons per inline keyboard.
-REPLICATE_MENU_LIMIT = 90
-
-TTS_MODELS: dict = {
-    'tts0': ('Gemini 3.8 Flash TTS', 'gemini-3.8-flash-tts'),
-    'tts1': ('Gemini 3.8 Flash Lite TTS', 'gemini-3.8-flash-lite-tts'),
-}
-
-
-_nsfw_awaiting_input: dict = {}
-
-async def refresh_models():
-    gemini_models = await fetch_gemini_image_models()
-    if gemini_models:
-        PROVIDER_MODELS['gemini'] = [(label, f'gi{i}') for (i, (label, _)) in enumerate(gemini_models)]
-        for (i, (_, model_id)) in enumerate(gemini_models):
-            MODEL_TO_REAL[f'gi{i}'] = ('gemini', model_id)
-    openai_models = await fetch_openai_image_models()
-    if openai_models:
-        PROVIDER_MODELS['gpt'] = [(label, f'oi{i}') for (i, (label, _)) in enumerate(openai_models)]
-        for (i, (_, model_id)) in enumerate(openai_models):
-            MODEL_TO_REAL[f'oi{i}'] = ('gpt', model_id)
-    replicate_models = await fetch_replicate_image_models()
-    if replicate_models:
-        custom_models = [
-            ('Recraft V3 (Дизайн)', 'recraft-ai/recraft-v3'),
-            ('FLUX.1 Dev (Реализм)', 'black-forest-labs/flux-dev'),
-            ('FLUX.1 Schnell (Быстро)', 'black-forest-labs/flux-schnell'),
-            ('WAI Illustrious v12 ', 'aisha-ai-official/wai-nsfw-illustrious-v12'),
-            ('WAI Illustrious v11 ', 'aisha-ai-official/wai-nsfw-illustrious-v11'),
-            ('NSFW FLUX Dev ', 'aisha-ai-official/nsfw-flux-dev')
-        ]
-        all_models = custom_models.copy()
-        custom_paths = {p for (_, p) in custom_models}
-        for (label, path) in replicate_models:
-            if path not in custom_paths:
-                all_models.append((label, path))
-        all_models = all_models[:REPLICATE_MENU_LIMIT]
-        PROVIDER_MODELS['nsfw'] = [(label, f'rep{i}') for (i, (label, _)) in enumerate(all_models)]
-        for (i, (_, model_id)) in enumerate(all_models):
-            MODEL_TO_REAL[f'rep{i}'] = ('nsfw', model_id)
-    from services.video_service import fetch_veo_models
-    from services.audio_service import fetch_gemini_tts_models
-    veo_models = await fetch_veo_models()
-    if veo_models:
-        for key in [k for k in VEO_MODELS if k.startswith(('veo', 'omni'))]:
-            del VEO_MODELS[key]
-        for (i, (label, model_id)) in enumerate(veo_models):
-            VEO_MODELS[f'veo{i}'] = (label, model_id)
-    tts_models = await fetch_gemini_tts_models()
-    if tts_models:
-        for (i, (label, model_id)) in enumerate(tts_models):
-            TTS_MODELS[f'tts{i}'] = (label, model_id)
-    logger.info(f"Models refreshed: Gemini={len(PROVIDER_MODELS['gemini'])} GPT={len(PROVIDER_MODELS['gpt'])} Veo={len(VEO_MODELS)} TTS={len(TTS_MODELS)}")
+_nsfw_awaiting_input: dict = register_ttl_store(TTLDict(ttl=1800, max_size=300))
 
 @media_router.message(Command('image'))
 async def cmd_image(message: types.Message):

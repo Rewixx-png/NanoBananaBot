@@ -4,6 +4,7 @@ Sandbox execution tools — Python, shell, Playwright, media analysis, and outpu
 Runs commands via AgentWorkspace.run_as_user() under the hatani system user.
 """
 import logging
+from utils import http_session
 
 import os
 import re
@@ -185,7 +186,7 @@ async def _tool_analyze_audio(
     last_err = ""
     for key in keys[:5]:
         try:
-            async with aiohttp.ClientSession() as s:
+            async with http_session() as s:
                 async with s.post(
                     url, json=payload,
                     headers=_gemini_headers(key),

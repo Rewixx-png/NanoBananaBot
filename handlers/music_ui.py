@@ -7,6 +7,7 @@ from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMa
 
 from config import NEWS_EMOJI_IDS, SUNO_LYRICS_MAX_CHARS
 from log_filter import mask_secrets
+from settings import settings as _settings
 from state import pending_lyria_configs, pending_suno_configs
 
 _BTN_FIELDS = getattr(InlineKeyboardButton, "model_fields", {})
@@ -14,20 +15,15 @@ _HAS_BTN_STYLE = "style" in _BTN_FIELDS
 _HAS_BTN_ICON = "icon_custom_emoji_id" in _BTN_FIELDS
 _HAS_COPY_TEXT = "copy_text" in _BTN_FIELDS
 
-_SUNO_DURATIONS = (30, 60, 90, 120, 180, 240, 360)
-_SUNO_QUICK_DURATIONS = (30, 60, 120, 180)
-_SUNO_STYLE_WEIGHTS = (0.0, 0.25, 0.5, 0.65, 0.8, 1.0)
-_SUNO_WEIRDNESS = (0.0, 0.25, 0.5, 0.65, 1.0)
-_SUNO_AUDIO_WEIGHTS = (0.0, 0.25, 0.5, 0.65, 1.0)
-_SUNO_VARIETY = (0, 1, 2, 3, 4)
-_SUNO_VOCAL = (("Любой", ""), ("Мужской", "m"), ("Женский", "f"))
+_SUNO_DURATIONS = _settings.music.suno_presets["durations"]
+_SUNO_QUICK_DURATIONS = _settings.music.suno_presets["quick_durations"]
+_SUNO_STYLE_WEIGHTS = _settings.music.suno_presets["style_weights"]
+_SUNO_WEIRDNESS = _settings.music.suno_presets["weirdness"]
+_SUNO_AUDIO_WEIGHTS = _settings.music.suno_presets["audio_weights"]
+_SUNO_VARIETY = _settings.music.suno_presets["variety"]
+_SUNO_VOCAL = _settings.music.suno_presets["vocal"]
 
-_LYRIA_TEMPS = (
-    ("Спокойный", "safe"),
-    ("Обычный", "normal"),
-    ("Смелый", "bold"),
-    ("Дикий", "wild"),
-)
+_LYRIA_TEMPS = _settings.music.lyria_presets["temp_options"]
 
 _MODEL_ICONS = {
     "suno-v6": "music",

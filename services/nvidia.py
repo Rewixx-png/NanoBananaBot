@@ -1,4 +1,5 @@
 import asyncio
+from utils import http_session
 import base64
 import json
 import logging
@@ -38,7 +39,7 @@ async def generate_image_with_nvidia(
         if state_data:
             state_data['status'] = f'Пробую ключ {idx+1}/{len(api_keys)} (NVIDIA)'
         headers = {'Authorization': f'Bearer {api_key}', 'Accept': 'application/json', 'Content-Type': 'application/json'}
-        async with aiohttp.ClientSession() as session:
+        async with http_session() as session:
             try:
                 async with session.post(url, json=payload, headers=headers, timeout=request_timeout) as resp:
                     if resp.status == 200:

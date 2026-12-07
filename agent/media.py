@@ -1,6 +1,7 @@
 """Image, video, TTS, QR, chart, and translation tools."""
 
 import asyncio
+from utils import http_session
 import io
 import logging
 import os
@@ -138,7 +139,8 @@ async def _tool_generate_image(prompt: str, send_cb: Callable, provider: str = "
     img_bytes: bytes | None = None
     note = ""
 
-    _GPT_MODELS = {"gpt-image-2", "gpt-image-1.5", "dall-e-3", "dall-e-2"}
+    from settings import settings as _settings
+    _GPT_MODELS = _settings.media.gpt_image_model_ids
     _GPT_PROVIDERS = {"openai", "gpt", "gpt4", "dalle", "dall-e"}
 
     use_gpt = provider.lower() in _GPT_PROVIDERS or model in _GPT_MODELS or model.startswith("openai/")
@@ -169,7 +171,7 @@ async def _tool_list_image_models() -> str:
     if not keys:
         return "OpenAI ключи не настроены."
     try:
-        async with aiohttp.ClientSession() as s:
+        async with http_session() as s:
             async with s.get(
                 f"{OPENAI_BASE_URL}/models",
                 headers={"Authorization": f"Bearer {keys[0]}"},

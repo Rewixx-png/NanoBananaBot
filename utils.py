@@ -1,13 +1,33 @@
+import asyncio
+from contextlib import asynccontextmanager
+import html as _html
 import logging
 import time
-from aiogram import Bot
-from config import CHAT_ID, ALLOWED_USER_IDS, BANNED_USER_IDS, TEXT_ONLY_CHAT_ID, FULL_ACCESS_CHAT_ID, ADMIN_IDS
+from html.parser import HTMLParser as _HTMLParser
 
-_MEMBERSHIP_CACHE: dict[int, tuple[bool, float]] = {}
-_MEMBERSHIP_CACHE_TTL = 30.0
+from aiogram import Bot
+
+from config import (
+    ADMIN_IDS,
+    ALLOWED_USER_IDS,
+    BANNED_USER_IDS,
+    CHAT_ID,
+    FULL_ACCESS_CHAT_ID,
+    MEMBERSHIP_CACHE_TTL,
+    TEXT_ONLY_CHAT_ID,
+)
+from state import TTLDict, banned_user_ids, register_ttl_store
+
+_MEMBERSHIP_CACHE_TTL = MEMBERSHIP_CACHE_TTL
+_MEMBERSHIP_CACHE: dict[int, tuple[bool, float]] = register_ttl_store(
+    TTLDict(ttl=_MEMBERSHIP_CACHE_TTL, max_size=2000)
+)
+
 
 def is_banned(user_id: int) -> bool:
-    return user_id in BANNED_USER_IDS
+    """Return True if user_id is banned via .env OR persisted SQLite DB."""
+    return user_id in BANNED_USER_IDS or user_id in banned_user_ids
+
 
 def make_safe_caption(prefix: str, prompt: str) -> str:
     max_len = 1024
@@ -16,13 +36,13 @@ def make_safe_caption(prefix: str, prompt: str) -> str:
     allowed_prompt_len = max_len - len(prefix) - 3
     if allowed_prompt_len > 0:
         return f"{prefix}{prompt[:allowed_prompt_len]}..."
-    else:
-        return prefix[:max_len]
+    return prefix[:max_len]
 
-async def check_membership(bot: Bot, user_id: int, chat_id: int=None) -> bool:
+
+async def check_membership(bot: Bot, user_id: int, chat_id: int = None) -> bool:
     if user_id in ADMIN_IDS:
         return True
-    if user_id in BANNED_USER_IDS:
+    if is_banned(user_id):
         return False
     if user_id in ALLOWED_USER_IDS:
         return True
@@ -34,16 +54,12 @@ async def check_membership(bot: Bot, user_id: int, chat_id: int=None) -> bool:
         return cached[0]
     try:
         member = await bot.get_chat_member(chat_id=CHAT_ID, user_id=user_id)
-        allowed = member.status in ['member', 'administrator', 'creator']
+        allowed = member.status in ('member', 'administrator', 'creator')
     except Exception as e:
         logging.error(f'Ошибка проверки подписки: {e}')
         allowed = False
     _MEMBERSHIP_CACHE[user_id] = (allowed, now)
     return allowed
-
-
-import html as _html
-from html.parser import HTMLParser as _HTMLParser
 
 
 class _HTMLSanitizer(_HTMLParser):
@@ -75,7 +91,10 @@ class _HTMLSanitizer(_HTMLParser):
                         if proto not in self.allowed_protocols:
                             continue
                 valid_attrs.append((k, v))
-        attr_str = ''.join(f' {k}="{_html.escape(v, quote=True)}"' if v is not None else f' {k}' for k, v in valid_attrs)
+        attr_str = ''.join(
+            f' {k}="{_html.escape(v, quote=True)}"' if v is not None else f' {k}'
+            for k, v in valid_attrs
+        )
         close_str = ' /' if self_closing else ''
         self.out.append(f'<{tag}{attr_str}{close_str}>')
 
@@ -102,32 +121,58 @@ def clean_html(text: str, tags: list, attributes: dict = None, protocols: list =
 
 
 _http_session = None
+_http_session_loop = None
 
 
 async def get_http_session():
     """Lazy-init shared persistent HTTP session for API requests."""
-    global _http_session
+    global _http_session, _http_session_loop
     import aiohttp
+
     if hasattr(aiohttp.ClientSession, "return_value") or hasattr(aiohttp.ClientSession, "mock_calls"):
         return aiohttp.ClientSession()
-    if _http_session is None or _http_session.closed:
+
+    loop = asyncio.get_running_loop()
+    if (
+        _http_session is None
+        or _http_session.closed
+        or _http_session_loop is not loop
+        or (_http_session_loop is not None and _http_session_loop.is_closed())
+    ):
         connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=300, force_close=False)
         timeout = aiohttp.ClientTimeout(total=120, connect=15, sock_read=30)
         _http_session = aiohttp.ClientSession(connector=connector, timeout=timeout)
+        _http_session_loop = loop
     return _http_session
 
 
 async def close_http_session():
     """Gracefully close the shared HTTP session on bot shutdown."""
-    global _http_session
+    global _http_session, _http_session_loop
     if _http_session and not _http_session.closed:
         await _http_session.close()
-        _http_session = None
+    _http_session = None
+    _http_session_loop = None
+
+
+@asynccontextmanager
+async def http_session():
+    """Yield the shared persistent HTTP session without closing it on exit."""
+    import aiohttp
+
+    if hasattr(aiohttp.ClientSession, "return_value") or hasattr(aiohttp.ClientSession, "mock_calls"):
+        sess = aiohttp.ClientSession()
+        if hasattr(sess, "__aenter__"):
+            async with sess as entered:
+                yield entered
+        else:
+            yield sess
+        return
+    yield await get_http_session()
 
 
 async def run_ffmpeg(args: list[str], timeout: int = 30) -> tuple[int, bytes, bytes]:
-    """Run an ffmpeg/ffprobe command asynchronously with timeout and return (returncode, stdout, stderr)."""
-    import asyncio
+    """Run an ffmpeg/ffprobe command asynchronously with timeout and reap on timeout."""
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -140,6 +185,7 @@ async def run_ffmpeg(args: list[str], timeout: int = 30) -> tuple[int, bytes, by
         except asyncio.TimeoutError:
             try:
                 proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=5)
             except Exception:
                 pass
             raise TimeoutError(f"Command {' '.join(args[:2])}... timed out after {timeout}s")

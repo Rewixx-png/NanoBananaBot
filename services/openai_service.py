@@ -1,4 +1,5 @@
 import asyncio
+from utils import http_session
 import base64
 import json
 import logging
@@ -28,7 +29,7 @@ async def parse_openai_image_response(resp) -> Tuple[Optional[bytes], Optional[s
             return (base64.b64decode(image_item['b64_json']), None)
         image_url = image_item.get('url')
         if image_url:
-            async with aiohttp.ClientSession() as dl_session:
+            async with http_session() as dl_session:
                 async with dl_session.get(image_url, timeout=120) as img_resp:
                     if img_resp.status == 200:
                         return (await img_resp.read(), None)
@@ -63,7 +64,7 @@ async def generate_image_with_gpt(
         if state_data:
             state_data['status'] = f'Пробую ключ {idx+1}/{len(api_keys)} (OpenAI)'
         headers = {'Authorization': f'Bearer {api_key}'}
-        async with aiohttp.ClientSession() as session:
+        async with http_session() as session:
             try:
                 if all_ref_images and (not model.startswith('dall-e')):
                     _edit_model = model.split('-202')[0] if '-202' in model else model
@@ -160,7 +161,7 @@ async def fetch_openai_image_models() -> list:
     api_keys = await load_openai_keys()
     for key in api_keys:
         try:
-            async with aiohttp.ClientSession() as session:
+            async with http_session() as session:
                 async with session.get(f'{OPENAI_BASE_URL}/models', headers={'Authorization': f'Bearer {key}'}, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                     if resp.status != 200:
                         continue

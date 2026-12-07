@@ -1,5 +1,6 @@
 """Utility tools for the agent loop — fetch, math, logs, file I/O."""
 import json
+from utils import http_session
 import math
 import operator
 import os
@@ -23,7 +24,7 @@ async def _tool_fetch_json(url: str) -> str:
     if not is_safe_url(url):
         return "fetch_json error: unsafe URL blocked"
     try:
-        async with aiohttp.ClientSession() as s:
+        async with http_session() as s:
             async with s.get(url, timeout=aiohttp.ClientTimeout(total=15),
                              headers={"User-Agent": "Mozilla/5.0"}) as resp:
                 if resp.status != 200:

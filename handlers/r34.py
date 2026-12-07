@@ -14,6 +14,7 @@ from aiogram import types
 from aiogram.filters import Command
 from aiogram.types import FSInputFile, InputMediaPhoto
 
+from state import TTLDict, register_ttl_store
 from config import (
     R34_ALBUM_DELAY,
     R34_ALBUM_SIZE,
@@ -31,7 +32,7 @@ from services.r34_service import download_image_to_file, search_r34
 logger = logging.getLogger(__name__)
 
 _active_r34_users: set[int] = set()
-_user_r34_cooldowns: dict[int, float] = {}
+_user_r34_cooldowns: dict[int, float] = register_ttl_store(TTLDict(ttl=3600, max_size=2000))
 
 
 def _progress_bar(done: int, total: int, width: int = 10) -> str:

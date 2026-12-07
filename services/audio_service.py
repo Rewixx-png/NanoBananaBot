@@ -51,7 +51,7 @@ async def fetch_gemini_tts_models() -> list:
         return []
     url = _gemini_url("models") + "?pageSize=200"
     headers = _gemini_headers(keys[0])
-    async with aiohttp.ClientSession() as session:
+    async with http_session() as session:
         try:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 200:
